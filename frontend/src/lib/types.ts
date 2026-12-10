@@ -23,7 +23,55 @@ export type RecruitmentStatus =
   | "not_interested"
   | "do_not_contact";
 
-export type CallStatus = "queued" | "ringing" | "in_progress" | "completed" | "no_answer" | "busy" | "failed";
+/**
+ * The fifteen call states from the M2 lifecycle.
+ *
+ * Grouped here so the UI can reason about them without repeating string literals:
+ * a call in an active state is still moving, and a call in a terminal state will
+ * never change again.
+ */
+export type CallStatus =
+  | "created"
+  | "queued"
+  | "initiating"
+  | "ringing"
+  | "answered"
+  | "in_progress"
+  | "completed"
+  | "no_answer"
+  | "busy"
+  | "failed"
+  | "cancelled"
+  | "callback_requested"
+  | "ai_processing_withdrawn"
+  | "not_interested"
+  | "do_not_contact";
+
+/** States in which a call is still going to change. */
+export const ACTIVE_CALL_STATUSES: CallStatus[] = [
+  "created",
+  "queued",
+  "initiating",
+  "ringing",
+  "answered",
+  "in_progress",
+];
+
+/** States after which a call will never change again. */
+export const TERMINAL_CALL_STATUSES: CallStatus[] = [
+  "completed",
+  "no_answer",
+  "busy",
+  "failed",
+  "cancelled",
+  "callback_requested",
+  "ai_processing_withdrawn",
+  "not_interested",
+  "do_not_contact",
+];
+
+export const isCallActive = (status: CallStatus | string): boolean =>
+  ACTIVE_CALL_STATUSES.includes(status as CallStatus);
 
 export type RecordingStatus = "disabled" | "not_permitted" | "available" | "failed";
 
@@ -191,6 +239,21 @@ export interface Call {
   reviewed_by: string | null;
   is_simulated: boolean;
   hr_notes: string | null;
+
+  /* ---- M2 async lifecycle (read-only) ---- */
+  /** "pending" until the provider's canonical result has been applied. */
+  reconciliation_state: string | null;
+  reconciled_at: string | null;
+  provider_disposition: string | null;
+  failure_reason: string | null;
+  termination_detail: string | null;
+  /** Set when the candidate withdrew AI-processing permission mid-call. */
+  ai_permission_withdrawn_at: string | null;
+  blocked_reason: string | null;
+  attempts: number;
+  /** A dial may have reached the candidate; the call will be reconciled, not re-dialled. */
+  dial_may_have_happened: boolean;
+
   created_at: string;
   updated_at: string;
   candidate_name: string | null;
@@ -287,6 +350,13 @@ export interface Metadata {
   ai_disclosure_statuses: EnumOption[];
   screening_review_states: EnumOption[];
   default_screening_fields: EnumOption[];
+
+  /* ---- M2 conversation facts, sourced from the backend script ---- */
+  /** The exact disclosure the agent delivers; the UI shows this verbatim. */
+  disclosure_text: string;
+  script_version: string;
+  recording_enabled: boolean;
+  provider_recording_suppression_verified: boolean;
 }
 
 export interface Health {

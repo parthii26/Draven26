@@ -1,27 +1,37 @@
 """Screening call service.
 
-Orchestrates a simulated call end to end and is the **only** place that writes
-``Call`` and ``ScreeningAnswer`` rows.
+This module owns the **request-time** half of a call: validating that a call may
+happen, recording the consent basis, creating the call row and queueing durable
+work. It deliberately does **not** run a conversation.
 
-Consent enforcement happens here, in backend code, before any call row is
-created. A frontend that hides a button is not a control; this is.
+Why this changed in M2
+----------------------
+M1 ran the whole simulated conversation inside ``POST /calls/start`` because the
+mock engine returns instantly. A real call takes minutes, so the request now
+returns ``202 Accepted`` immediately and a separate worker (``services.worker``)
+does the calling. The persistence of work in ``call_jobs`` means a call queued
+before a restart is still dialled after it.
 
 Order of operations for ``start_call``
--------------------------------------
+--------------------------------------
 1. Resolve the application; load candidate and job.
-2. Evaluate the consent gate (``app.services.consent``). Refuse with 403 if
-   contact or AI-processing permission is missing/denied, or if the candidate
-   is marked Do Not Contact.
+2. Evaluate the consent gate (``app.services.consent``). Refuse with 403 and an
+   audited *reason* if contact or AI-processing permission is missing, denied or
+   withdrawn, or if the candidate is marked Do Not Contact.
 3. Require explicit HR acknowledgement of the AI disclosure.
 4. Require at least one active screening question on the job.
-5. Snapshot the three permissions onto the call row (immutable afterwards).
-6. Create the call, run the engine, persist transcript, and extract answers.
-7. Create a recording artifact **only** if recording permission was GRANTED.
+5. Refuse if another call is already active for this application.
+6. Snapshot the three permissions onto the call row (immutable afterwards) and
+   create the call in state ``CREATED``.
+7. Queue durable work and mark the call ``QUEUED``.
+8. Return. Nothing waits for a conversation.
 
-Running the conversation is done in the same request for M1: calls are fast and
-deterministic. A real engine would move step 6 to a background task; the adapter
-boundary already isolates that change.
+Recording is disabled for the whole of M2 (``settings.recording_enabled``), so
+no call can produce an audio artifact regardless of permission. The permission
+snapshot is still recorded, because the *basis* for that decision must survive.
 """
+
+
 
 from __future__ import annotations
 
@@ -34,7 +44,10 @@ from sqlalchemy.orm import Session
 
 from app.adapters.base import CallEngineAdapter
 from app.adapters.mock_dograh import SIMULATED_NOTICE, get_call_adapter
+from app.config import settings
 from app.domain_enums import (
+    CallBlockReason,
+    CallJobKind,
     CallOutcome,
     CallStatus,
     PermissionStatus,
@@ -53,7 +66,8 @@ from app.errors import (
 )
 from app.models import Application, Call, Candidate, Job, ScreeningAnswer, ScreeningQuestion
 from app.schemas.calls import CallStartRequest
-from app.services import storage
+from app.services import call_jobs as job_service
+from app.services import call_lifecycle
 from app.services.applications import (
     _application_label,
     change_status,
@@ -104,25 +118,117 @@ def list_calls(
 
 
 # --------------------------------------------------------------------- #
-# Start
+# Start (asynchronous)
 # --------------------------------------------------------------------- #
+#: Block reasons that map to the ``do_not_contact`` error code rather than the
+#: generic ``consent_required`` code.
+_DNC_BLOCK_REASONS = frozenset(
+    {
+        CallBlockReason.DO_NOT_CONTACT.value,
+        CallBlockReason.APPLICATION_DO_NOT_CONTACT.value,
+    }
+)
+
+
+def _block_codes_from_eligibility(candidate: Candidate, eligibility) -> list[str]:
+    """Machine-readable block codes, parallel to the human-readable reasons.
+
+    The consent service already produces sentences for HR ("Contact permission has
+    not been recorded..."). The API contract exposes those, and the UI shows them
+    verbatim. Codes are added alongside rather than instead, because a caller that
+    needs to branch on *why* a call was blocked should not have to match on prose.
+    """
+    codes: list[str] = []
+
+    if candidate.do_not_contact:
+        codes.append(CallBlockReason.DO_NOT_CONTACT.value)
+
+    contact = eligibility.contact_permission
+    if contact is not PermissionStatus.GRANTED:
+        codes.append(
+            CallBlockReason.CONTACT_PERMISSION_DENIED.value
+            if contact is PermissionStatus.DENIED
+            else CallBlockReason.CONTACT_PERMISSION_MISSING.value
+        )
+
+    ai = eligibility.ai_processing_permission
+    if ai is not PermissionStatus.GRANTED:
+        if ai is PermissionStatus.WITHDRAWN:
+            codes.append(CallBlockReason.AI_PERMISSION_WITHDRAWN.value)
+        elif ai is PermissionStatus.DENIED:
+            codes.append(CallBlockReason.AI_PERMISSION_DENIED.value)
+        else:
+            codes.append(CallBlockReason.AI_PERMISSION_MISSING.value)
+
+    if not codes and eligibility.block_reasons:
+        codes.append(CallBlockReason.APPLICATION_DO_NOT_CONTACT.value)
+
+    return codes or [CallBlockReason.CONTACT_PERMISSION_MISSING.value]
+
+
+def _raise_blocked(
+    db: Session,
+    *,
+    candidate: Candidate,
+    application: Application,
+    eligibility,
+    operator: str,
+) -> None:
+    """Record a refused call on the audit trail, then raise.
+
+    The refusal is committed before the exception so the record survives the
+    ``get_db`` rollback. A blocked call must always be explainable afterwards.
+    """
+    reasons = list(eligibility.block_reasons)
+    codes = _block_codes_from_eligibility(candidate, eligibility)
+
+    record_audit(
+        db,
+        entity_type="call",
+        entity_id=0,
+        action="call.blocked_by_consent",
+        change_summary={
+            "block_reasons": {"from": None, "to": reasons},
+            "block_codes": {"from": None, "to": codes},
+            "candidate_id": {"from": None, "to": candidate.id},
+            "application_id": {"from": None, "to": application.id},
+        },
+        entity_label=candidate.full_name,
+        actor=operator,
+    )
+    db.commit()
+
+    raise ConsentError(
+        "The screening call was blocked by the consent checks.",
+        code="do_not_contact"
+        if any(code in _DNC_BLOCK_REASONS for code in codes)
+        else "consent_required",
+        details={
+            "block_reasons": reasons,
+            "block_codes": codes,
+            "block_reason_labels": [CallBlockReason(code).label for code in codes],
+            "candidate_id": candidate.id,
+            "application_id": application.id,
+        },
+    )
+
+
 def start_call(
     db: Session,
     payload: CallStartRequest,
     *,
     adapter: Optional[CallEngineAdapter] = None,
+    enqueue: bool = True,
 ) -> tuple[Call, str]:
-    """Start (and, in M1, immediately complete) a simulated screening call.
+    """Create a screening call and queue it. Returns immediately.
 
-    Returns the persisted call plus the AI disclosure text that was delivered.
+    Returns ``(call, disclosure_message)`` where ``call`` is in ``QUEUED`` and has
+    no transcript yet. The conversation is produced later by the worker.
+
+    ``enqueue=False`` creates the call without queueing work, which lets tests
+    drive the queue by hand.
     """
     engine = adapter or get_call_adapter()
-
-    if engine.name != "mock":
-        raise ProviderError(
-            "Only the simulated call engine is available in M1.",
-            details={"provider": engine.name},
-        )
 
     application = resolve_application(
         db,
@@ -144,29 +250,12 @@ def start_call(
         application_status=application.recruitment_status,
     )
     if not eligibility.allowed:
-        record_audit(
+        _raise_blocked(
             db,
-            entity_type="call",
-            entity_id=0,
-            action="call.blocked_by_consent",
-            change_summary={"block_reasons": {"from": None, "to": eligibility.block_reasons}},
-            entity_label=candidate.full_name,
-            actor=payload.hr_operator,
-        )
-        # Commit before raising: get_db() rolls back on any exception, so an
-        # uncommitted refusal record would be silently discarded. The refusal
-        # must survive the 403 it describes.
-        db.commit()
-        # Do Not Contact is a distinct, unambiguous refusal.
-        code = "do_not_contact" if candidate.do_not_contact else "consent_required"
-        raise ConsentError(
-            "The screening call was blocked by the consent checks.",
-            code=code,
-            details={
-                "block_reasons": eligibility.block_reasons,
-                "candidate_id": candidate.id,
-                "application_id": application.id,
-            },
+            candidate=candidate,
+            application=application,
+            eligibility=eligibility,
+            operator=payload.hr_operator,
         )
 
     # --- 2. AI disclosure acknowledgement ---
@@ -194,42 +283,41 @@ def start_call(
             details={"job_id": job.id},
         )
 
-    # --- 4. Refuse if a call is already in progress for this application ---
+    # --- 4. Refuse if a call is already active for this application ---
     running = db.scalars(
         select(Call).where(
             Call.application_id == application.id,
-            Call.call_status.in_(
-                [CallStatus.QUEUED.value, CallStatus.RINGING.value, CallStatus.IN_PROGRESS.value]
-            ),
+            Call.call_status.in_(call_lifecycle.active_states()),
         )
     ).first()
     if running is not None:
         raise ConflictError(
-            f"Call #{running.id} is already in progress for this application.",
-            details={"active_call_id": running.id},
+            f"Call #{running.id} is already active for this application.",
+            details={"active_call_id": running.id, "active_call_status": running.call_status},
         )
 
     # --- 5. Create the call and snapshot permissions ---
-    recording_permitted = eligibility.recording_allowed
+    # Recording is disabled for all of M2, so the call never permits it. The
+    # candidate's actual permission is still snapshotted, because that is the
+    # basis for the decision and must remain auditable.
+    recording_permitted = False
     now = datetime.now(timezone.utc)
 
     call = Call(
         candidate_id=candidate.id,
         application_id=application.id,
         call_provider=engine.name,
-        call_status=CallStatus.RINGING.value,
+        call_status=CallStatus.CREATED.value,
         started_at=now,
-        ai_disclosure_status="disclosed",
+        ai_disclosure_status="pending",
         contact_permission_snapshot=eligibility.contact_permission.value,
         ai_processing_permission_snapshot=eligibility.ai_processing_permission.value,
         recording_permission_snapshot=eligibility.recording_permission.value,
-        recording_status=(
-            RecordingStatus.DISABLED.value
-            if recording_permitted
-            else RecordingStatus.NOT_PERMITTED.value
-        ),
+        recording_status=RecordingStatus.DISABLED.value,
         screening_review_state=ScreeningReviewState.NOT_STARTED.value,
-        is_simulated=True,
+        is_simulated=bool(getattr(engine, "is_simulated", True)),
+        attempts=0,
+        termination_detail=None,
     )
     db.add(call)
     db.flush()
@@ -238,12 +326,19 @@ def start_call(
         db,
         entity_type="call",
         entity_id=call.id,
-        action="call.started",
+        action="call.initiated",
         change_summary={
             "call_provider": {"from": None, "to": engine.name},
-            "simulated": {"from": None, "to": True},
+            "simulated": {"from": None, "to": call.is_simulated},
+            "call_status": {"from": None, "to": call.call_status},
             "contact_permission": {"from": None, "to": eligibility.contact_permission.value},
+            "ai_processing_permission": {
+                "from": None,
+                "to": eligibility.ai_processing_permission.value,
+            },
             "recording_permission": {"from": None, "to": eligibility.recording_permission.value},
+            "recording_enabled": {"from": None, "to": settings.recording_enabled},
+            "question_count": {"from": None, "to": len(questions)},
         },
         entity_label=_application_label(db, application),
         actor=payload.hr_operator,
@@ -260,159 +355,22 @@ def start_call(
                 actor=payload.hr_operator,
             )
 
-    # --- 6. Run the engine ---
-    try:
-        initiation = engine.initiate(
-            candidate_name=candidate.full_name,
-            candidate_phone=candidate.phone_number,
-            job_title=job.title,
-            recording_permitted=recording_permitted,
-        )
-        call.external_call_id = initiation.external_call_id
-        call.call_status = CallStatus.IN_PROGRESS.value
-
-        result = engine.run_conversation(
-            external_call_id=initiation.external_call_id or f"mock-{call.id}",
-            questions=[
-                {
-                    "field_key": q.field_key,
-                    "question_text": q.question_text,
-                    "display_order": q.display_order,
-                }
-                for q in questions
-            ],
-            candidate_name=candidate.full_name,
-            job_title=job.title,
-            step_delay_seconds=0.0,
-        )
-    except Exception as exc:  # pragma: no cover - defensive
-        logger.exception("Simulated call engine failed for call %s", call.id)
-        call.call_status = CallStatus.FAILED.value
-        call.call_outcome = CallOutcome.FAILED.value
-        call.ended_at = datetime.now(timezone.utc)
-        call.duration_seconds = 0
-        record_audit(
-            db,
-            entity_type="call",
-            entity_id=call.id,
-            action="call.failed",
-            change_summary={"error": {"from": None, "to": str(exc)[:500]}},
-            entity_label=candidate.full_name,
-            actor=payload.hr_operator,
-        )
-        db.flush()
-        raise ProviderError(
-            "The simulated call engine failed. The call has been recorded as "
-            "failed.",
-            details={"call_id": call.id},
-        ) from exc
-
-    # --- 7. Persist transcript ---
-    turns_payload = [
-        {
-            "index": turn.index,
-            "speaker": turn.speaker,
-            "text": turn.text,
-            "at_seconds": turn.at_seconds,
-        }
-        for turn in result.turns
-    ]
-    transcript_text = result.transcript_text
-
-    try:
-        txt_path, json_path = storage.write_transcript(
-            call.id, transcript_text, turns_payload
-        )
-        call.transcript_path = txt_path
-    except OSError:
-        logger.warning("Could not write transcript file for call %s", call.id)
-        call.transcript_path = None
-
-    call.transcript = transcript_text
-    call.transcript_turns = turns_payload
-    call.call_status = result.status.value
-    call.call_outcome = result.outcome.value
-    call.ended_at = datetime.now(timezone.utc)
-    call.duration_seconds = result.duration_seconds
-    call.ai_disclosure_status = result.ai_disclosure_status.value
-
-    # --- 8. Recording artifact strictly gated on permission ---
-    if recording_permitted:
-        artifact_writer = getattr(engine, "recording_artifact_payload", None)
-        payload_data = (
-            artifact_writer(
-                call_id=call.id,
-                external_call_id=call.external_call_id or "",
-                duration_seconds=result.duration_seconds,
-            )
-            if callable(artifact_writer)
-            else None
-        )
-        if payload_data is not None:
-            try:
-                call.recording_path = storage.write_recording_placeholder(
-                    call.id, payload_data
-                )
-                call.recording_status = RecordingStatus.AVAILABLE.value
-            except OSError:
-                logger.warning("Could not write recording placeholder for call %s", call.id)
-                call.recording_status = RecordingStatus.FAILED.value
-    else:
-        # Explicitly no artifact. Nothing is written to storage.
-        call.recording_status = RecordingStatus.NOT_PERMITTED.value
-        call.recording_path = None
-        logger.info(
-            "Call %s: recording not permitted, no artifact written (candidate %s)",
-            call.id,
-            candidate.id,
-        )
-
-    # --- 9. Persist extracted answers ---
-    for extracted in result.answers:
-        question = next(
-            (q for q in questions if q.field_key == extracted.field_key), None
-        )
-        db.add(
-            ScreeningAnswer(
-                call_id=call.id,
-                question_id=question.id if question else None,
-                field_key=extracted.field_key,
-                question_text=extracted.question_text,
-                display_order=extracted.display_order,
-                original_answer=extracted.answer,
-                hr_answer=None,
-                confidence=extracted.confidence,
-                evidence_reference=(
-                    f"Transcript turn {extracted.evidence_turn_index}"
-                    if extracted.evidence_turn_index is not None
-                    else None
-                ),
-                evidence_turn_index=extracted.evidence_turn_index,
-                review_status=ReviewStatus.PENDING.value,
-            )
-        )
-
-    # --- 10. Move the application on, based on the outcome ---
-    _apply_outcome_status(db, application, result.outcome, actor=payload.hr_operator)
-
-    record_audit(
-        db,
-        entity_type="call",
-        entity_id=call.id,
-        action="call.completed",
-        change_summary={
-            "call_status": {"from": CallStatus.IN_PROGRESS.value, "to": result.status.value},
-            "outcome": {"from": None, "to": result.outcome.value},
-            "duration_seconds": {"from": None, "to": result.duration_seconds},
-            "recording_status": {"from": None, "to": call.recording_status},
-            "answer_count": {"from": None, "to": len(result.answers)},
-        },
-        entity_label=candidate.full_name,
-        actor=payload.hr_operator,
-    )
-
+    # --- 6. Queue durable work. The request ends here. ---
+    call_lifecycle.require(call.call_status, CallStatus.QUEUED)
+    call.call_status = CallStatus.QUEUED.value
+    if enqueue:
+        job_service.enqueue_call_job(db, call.id, kind=CallJobKind.DIAL)
     db.flush()
-    return call, initiation.disclosure_message
+
+    disclosure = engine.disclosure_message(job.title)
+    logger.info(
+        "Call %s queued for application %s (provider=%s, questions=%s)",
+        call.id,
+        application.id,
+        engine.name,
+        len(questions),
+    )
+    return call, disclosure
 
 
 def _allowed_from(status: RecruitmentStatus) -> frozenset[RecruitmentStatus]:
@@ -421,50 +379,93 @@ def _allowed_from(status: RecruitmentStatus) -> frozenset[RecruitmentStatus]:
     return ALLOWED_TRANSITIONS.get(status, frozenset())
 
 
-def _apply_outcome_status(
+#: Outcome → application status now lives in ``services.reconciliation``, which
+#: is the only place a finished call is applied. Keeping a second copy here is
+#: how the two paths would silently disagree.
+
+
+# --------------------------------------------------------------------- #
+# Cancel
+# --------------------------------------------------------------------- #
+def cancel_call(
     db: Session,
-    application: Application,
-    outcome: CallOutcome,
+    call_id: int,
     *,
-    actor: str,
-) -> None:
-    """Move the application to the status implied by the call outcome."""
-    mapping = {
-        CallOutcome.SCREENING_COMPLETED: RecruitmentStatus.HR_REVIEW_PENDING,
-        CallOutcome.PARTIAL_SCREENING: RecruitmentStatus.HR_REVIEW_PENDING,
-        CallOutcome.CANDIDATE_NOT_INTERESTED: RecruitmentStatus.NOT_INTERESTED,
-        CallOutcome.CALL_BACK_REQUESTED: RecruitmentStatus.CALL_BACK_REQUESTED,
-        CallOutcome.NO_ANSWER: RecruitmentStatus.NO_ANSWER,
-        CallOutcome.BUSY: RecruitmentStatus.BUSY,
-        CallOutcome.FAILED: RecruitmentStatus.CALL_FAILED,
-    }
-    target = mapping.get(outcome)
-    if target is None:
-        return
+    reason: str = "Cancelled by the recruitment team.",
+    actor: str = "local-hr-user",
+    adapter: Optional[CallEngineAdapter] = None,
+) -> Call:
+    """Cancel an active call.
 
-    current = RecruitmentStatus(application.recruitment_status)
-    if current is target:
-        return
-    from app.services.applications import can_transition
+    Cancelling is a *request*: the provider is asked to stop, outstanding work is
+    cancelled so the worker cannot dial it later, and the call is moved to a
+    terminal state. Cancelling a finished call is refused rather than silently
+    ignored, so the UI can tell HR the truth.
+    """
+    call = get_call(db, call_id)
 
-    allowed, _reason = can_transition(current, target)
-    if not allowed:
-        # Record the intent rather than forcing an illegal transition.
-        record_audit(
-            db,
-            entity_type="application",
-            entity_id=application.id,
-            action="application.status_skipped",
-            change_summary={
-                "requested": {"from": None, "to": target.value},
-                "current": {"from": None, "to": current.value},
-            },
-            entity_label=_application_label(db, application),
+    if not call_lifecycle.is_active(call.call_status):
+        raise StateError(
+            f"Call #{call.id} has already finished ({call.call_status}) and "
+            "cannot be cancelled.",
+            details={"call_status": call.call_status},
+        )
+
+    previous = call.call_status
+
+    # Stop any queued or in-flight work first: otherwise a worker could claim the
+    # job and dial after the cancellation.
+    cancelled_jobs = job_service.cancel_jobs_for_call(db, call.id, reason=reason)
+
+    # Ask the provider to stop, if a call was ever placed.
+    provider_stopped = True
+    if call.external_call_id:
+        engine = adapter or get_call_adapter()
+        try:
+            provider_stopped = bool(
+                engine.cancel(call.external_call_id, reason=reason)
+            )
+        except Exception:  # pragma: no cover - defensive
+            logger.exception("Provider could not cancel call %s", call.id)
+            provider_stopped = False
+
+    call_lifecycle.require(call.call_status, CallStatus.CANCELLED)
+    call.call_status = CallStatus.CANCELLED.value
+    call.call_outcome = CallOutcome.CANCELLED.value
+    call.finished_at = datetime.now(timezone.utc)
+    call.termination_detail = reason
+    call.failure_reason = None
+
+    from app.models import CallStateTransition
+
+    db.add(
+        CallStateTransition(
+            call_id=call.id,
+            from_state=previous,
+            to_state=CallStatus.CANCELLED.value,
+            source="hr",
+            reason=reason,
             actor=actor,
         )
-        return
+    )
 
-    change_status(db, application, StatusChangeRequest(status=target, reason=f"Call outcome: {outcome.label}"), actor=actor)
+    record_audit(
+        db,
+        entity_type="call",
+        entity_id=call.id,
+        action="call.cancelled",
+        change_summary={
+            "call_status": {"from": previous, "to": call.call_status},
+            "reason": {"from": None, "to": reason},
+            "jobs_cancelled": {"from": None, "to": cancelled_jobs},
+            "provider_stopped": {"from": None, "to": provider_stopped},
+        },
+        entity_label=f"call {call.id}",
+        actor=actor,
+    )
+    db.flush()
+    logger.info("Call %s cancelled: %s", call.id, reason)
+    return call
 
 
 # --------------------------------------------------------------------- #
@@ -613,14 +614,40 @@ def call_view(db: Session, call: Call) -> dict[str, Any]:
 
 
 def recording_info(call: Call) -> dict[str, Any]:
-    """Never-ambiguous recording statement for the UI."""
+    """Never-ambiguous recording statement for the UI.
+
+    In M2 ``recording_status`` is always ``disabled`` and ``artifact_exists`` is
+    always false. ``permitted`` reports what the *candidate* allowed, because the
+    UI must be able to say "permitted, but recording is switched off in this
+    build" rather than implying that a granted permission produced audio. Those
+    are different facts and conflating them is how a product ends up claiming a
+    recording exists when it does not.
+    """
     artifact_exists = call.recording_status == RecordingStatus.AVAILABLE.value
+    permitted = call.recording_permission_snapshot == PermissionStatus.GRANTED.value
+
+    if settings.recording_enabled:  # pragma: no cover - guarded off in M2
+        message = recording_message(call.recording_permission_snapshot, artifact_exists)
+    elif permitted:
+        message = (
+            "The candidate permitted recording, but recording is disabled in this "
+            "build. No audio was captured, stored or transmitted."
+        )
+    else:
+        message = (
+            "No recording exists. The candidate did not grant recording permission, "
+            "and recording is disabled in this build."
+        )
+
     return {
         "call_id": call.id,
         "recording_status": call.recording_status,
         "recording_permission_snapshot": call.recording_permission_snapshot,
         "artifact_exists": artifact_exists,
-        "message": recording_message(call.recording_permission_snapshot, artifact_exists),
+        "permitted": permitted,
+        "recording_enabled": settings.recording_enabled,
+        "provider_suppression_verified": settings.provider_recording_suppression_verified,
+        "message": message,
         "status_options": [status.value for status in RecordingStatus],
     }
 

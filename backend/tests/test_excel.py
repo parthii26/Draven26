@@ -2,6 +2,18 @@
 
 from __future__ import annotations
 
+
+def _drain_worker() -> None:
+    """Run the durable queue to completion.
+
+    M2 makes call execution asynchronous, so any test that needs a *finished*
+    call must drive the worker. Kept as a tiny local helper rather than a fixture
+    so the reason it is needed is visible at each call site.
+    """
+    from app.services.worker import CallWorker
+
+    CallWorker().drain()
+
 import io
 
 import pytest
@@ -207,6 +219,7 @@ def test_export_contains_candidates_and_screening(client, make_candidate, make_j
         "/api/calls/start",
         json={"application_id": application["id"], "ai_disclosure_acknowledged": True},
     )
+    _drain_worker()
 
     response = client.get("/api/candidates/export/workbook")
     assert response.status_code == 200
@@ -237,6 +250,7 @@ def test_export_preserves_original_and_corrected_answers(
         "/api/calls/start",
         json={"application_id": application["id"], "ai_disclosure_acknowledged": True},
     ).json()["call"]
+    _drain_worker()
     answer = client.get(f"/api/calls/{call['id']}/answers").json()[0]
     client.patch(f"/api/calls/answers/{answer['id']}", json={"hr_answer": "HR VALUE"})
 

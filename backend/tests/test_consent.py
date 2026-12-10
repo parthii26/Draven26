@@ -141,7 +141,7 @@ def test_clearing_do_not_contact_reallows_calls(client, make_candidate, make_job
         json={"do_not_contact": False},
     )
     response = _start_call(client, application["id"])
-    assert response.status_code == 201
+    assert response.status_code == 202
 
 
 # --------------------------------------------------------------------- #

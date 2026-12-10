@@ -10,7 +10,12 @@ from sqlalchemy.orm import Session
 from app.api.deps import serialise_answer, serialise_call
 from app.db import get_db
 from app.domain_enums import ReviewStatus
+from app.domain_enums import CallJobKind
+from app.models import CallEvent
 from app.schemas.calls import (
+    CallCancelRequest,
+    CallReconcileResponse,
+    CallReplayResponse,
     AnswerCorrectionRequest,
     CallCompleteResponse,
     CallDetail,
@@ -54,30 +59,37 @@ def list_calls(
 @router.post(
     "/start",
     response_model=CallStartResponse,
-    status_code=status.HTTP_201_CREATED,
-    summary="Start a simulated screening call",
+    status_code=status.HTTP_202_ACCEPTED,
+    summary="Queue a screening call (returns before the call happens)",
     responses={
+        202: {"description": "The call is queued. Poll GET /calls/{id} for progress."},
         403: {"description": "Consent gate refused, or candidate is Do Not Contact"},
-        409: {"description": "A call is already in progress"},
-        422: {"description": "AI disclosure not acknowledged, or job has no questions"},
+        409: {"description": "A call is already active, or the job has no questions"},
+        422: {"description": "AI disclosure not acknowledged"},
     },
 )
 def start_call(
     payload: CallStartRequest, db: Session = Depends(get_db)
 ) -> CallStartResponse:
-    """Run a simulated screening call end to end.
+    """Create a screening call and queue it. **This returns immediately.**
 
-    The consent gate is evaluated **in backend code** before any call record is
-    created:
+    M1 ran the whole conversation inside this request because the mock engine
+    was instantaneous. A real call lasts minutes, so the request now only does
+    the parts that must happen before a call can exist:
 
-    * ``do_not_contact`` or a ``do_not_contact`` application status → **403**
-    * contact permission not granted → **403**
-    * AI-processing permission not granted → **403**
-    * AI disclosure not acknowledged → **422**
-    * no active screening questions → **409/422**
+    1. the consent gate, evaluated in backend code;
+    2. the HR acknowledgement of the AI disclosure;
+    3. a durable queue entry that survives a restart.
 
-    Recording is a separate decision: when recording permission is not granted
-    the call still proceeds, but **no recording artifact is created**.
+    The call is returned in status ``queued`` with no transcript. Poll
+    ``GET /calls/{id}`` (or, in the UI, the call detail page) until it finishes.
+
+    The consent gate refuses with **403** when ``do_not_contact`` is set, or when
+    contact or AI-processing permission is not granted. An unacknowledged
+    disclosure is **422**. A job with no active questions is **409**.
+
+    Recording is disabled for all of M2, so no call can create an audio artifact
+    whatever the candidate's recording permission says.
     """
     call, disclosure = service.start_call(db, payload)
 
@@ -86,11 +98,18 @@ def start_call(
         call=CallOut.model_validate(data),
         disclosure_message=disclosure,
         simulated_notice=service.simulated_notice(),
+        queued=True,
+        poll_url=f"/calls/{call.id}",
     )
 
 
-@router.get("/{call_id}", response_model=CallDetail, summary="Get a call with transcript and answers")
-def get_call(call_id: int, db: Session = Depends(get_db)) -> CallDetail:
+def _detail(db: Session, call_id: int) -> dict:
+    """Build the full call detail payload (status, transcript, answers, consent).
+
+    Extracted so the detail endpoint and the cancel/reconcile routes cannot drift
+    apart — a cancel response that omitted the transcript, for example, would be a
+    different shape from a plain GET for no reason.
+    """
     from app.services.consent import evaluate_call_eligibility
 
     call = service.get_call(db, call_id)
@@ -99,7 +118,14 @@ def get_call(call_id: int, db: Session = Depends(get_db)) -> CallDetail:
     answers = service.list_answers(db, call_id)
     data["answers"] = [serialise_answer(answer) for answer in answers]
     data["transcript_turns"] = [
-        TranscriptTurn(**turn) for turn in (call.transcript_turns or [])
+        TranscriptTurn(
+            index=turn.get("index", position),
+            turn_index=turn.get("turn_index", turn.get("index", position)),
+            speaker=turn.get("speaker", "system"),
+            text=turn.get("text", ""),
+            at_seconds=float(turn.get("at_seconds") or 0.0),
+        )
+        for position, turn in enumerate(call.transcript_turns or [])
     ]
 
     from app.models import Application, Candidate
@@ -118,7 +144,15 @@ def get_call(call_id: int, db: Session = Depends(get_db)) -> CallDetail:
     else:
         data["can_start_another_call"] = False
 
-    return CallDetail(**data)
+    return data
+
+
+@router.get(
+    "/{call_id}", response_model=CallDetail, summary="Get a call with transcript and answers"
+)
+def get_call(call_id: int, db: Session = Depends(get_db)) -> CallDetail:
+    """Return everything the HR review screen needs for one call."""
+    return CallDetail(**_detail(db, call_id))
 
 
 @router.post(
@@ -232,3 +266,94 @@ def complete_review(
         set_application_status=payload.set_application_status,
     )
     return CallOut.model_validate(serialise_call(db, call))
+
+
+@router.post(
+    "/{call_id}/cancel",
+    response_model=CallDetail,
+    summary="Cancel an active call",
+    responses={409: {"description": "The call has already finished"}},
+)
+def cancel_call(
+    call_id: int, payload: CallCancelRequest, db: Session = Depends(get_db)
+) -> CallDetail:
+    """Cancel an active call and stop any pending work.
+
+    Queued jobs are cancelled *before* the provider is asked to stop, so a worker
+    cannot dial a call that HR has just cancelled. Cancelling a finished call is
+    refused with **409** rather than silently ignored.
+    """
+    service.cancel_call(db, call_id, reason=payload.reason, actor=payload.actor)
+    db.commit()
+    return CallDetail(**_detail(db, call_id))
+
+
+@router.post(
+    "/{call_id}/reconcile",
+    response_model=CallReconcileResponse,
+    summary="Fetch the canonical provider result now",
+)
+def reconcile_call(call_id: int, db: Session = Depends(get_db)) -> CallReconcileResponse:
+    """Force a reconciliation pass for one call.
+
+    This is what the worker does automatically; exposing it lets HR recover a
+    call whose notification never arrived, and lets an operator re-fetch after a
+    transient provider failure. It cannot be used to *invent* a result: the
+    outcome always comes from the provider's authenticated API.
+    """
+    from app.adapters.mock_dograh import get_call_adapter
+    from app.services import reconciliation
+
+    call = service.get_call(db, call_id)
+    result = reconciliation.reconcile_call(
+        db, get_call_adapter(), call, source="manual", actor="local-hr-user"
+    )
+    db.commit()
+    return CallReconcileResponse(
+        call_id=call_id,
+        applied=result.applied,
+        reason=result.reason,
+        retryable=result.retryable,
+        simulated_notice=service.simulated_notice(),
+    )
+
+
+@router.post(
+    "/{call_id}/replay-webhooks",
+    response_model=CallReplayResponse,
+    summary="Replay stored notifications for a call",
+)
+def replay_webhooks(call_id: int, db: Session = Depends(get_db)) -> CallReplayResponse:
+    """Re-queue reconciliation for every stored notification on a call.
+
+    Used to demonstrate replay protection: replaying the same deliveries twice
+    cannot change the outcome, because the first pass already applied it and
+    terminal states absorb later events.
+    """
+    from app.services import call_jobs as job_service
+
+    call = service.get_call(db, call_id)
+    events = list(
+        db.query(CallEvent)
+        .filter(CallEvent.call_id == call.id)
+        .order_by(CallEvent.id)
+        .all()
+    )
+
+    queued = 0
+    duplicates = 0
+    for event in events:
+        if event.processing_state in {"duplicate", "rejected"}:
+            duplicates += 1
+            continue
+        job_service.enqueue_call_job(db, call.id, kind=CallJobKind.RECONCILE)
+        queued += 1
+
+    db.commit()
+    return CallReplayResponse(
+        call_id=call_id,
+        events_seen=len(events),
+        events_queued=queued,
+        duplicates_skipped=duplicates,
+        simulated_notice=service.simulated_notice(),
+    )

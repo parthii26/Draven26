@@ -1,11 +1,21 @@
-"""Simulated call workflow tests."""
+"""Simulated call workflow tests.
+
+These were rewritten for M2.2. In M1 the mock conversation ran inside
+``POST /calls/start`` so the endpoint returned a finished call with a transcript;
+the M2 specification requires the request to return immediately (202) and a
+durable worker to do the calling. ``_run_call`` therefore queues the call and then
+drives the worker explicitly, and the tests assert on the *finished* call that the
+worker produces. The previous expectations (201, transcript in the start
+response) are deliberately not preserved — the milestone overturns them.
+"""
 
 from __future__ import annotations
 
 import pytest
 
 
-def _run_call(client, application_id: int) -> dict:
+def _start_call(client, application_id: int):
+    """Queue a call. Returns the 202 response, which has no transcript yet."""
     response = client.post(
         "/api/calls/start",
         json={
@@ -13,8 +23,21 @@ def _run_call(client, application_id: int) -> dict:
             "ai_disclosure_acknowledged": True,
         },
     )
-    assert response.status_code == 201, response.text
-    return response.json()
+    assert response.status_code == 202, response.text
+    return response
+
+
+def _run_call(client, application_id: int, worker=None) -> dict:
+    """Queue a call, run the worker, and return the finished call."""
+    from app.services.worker import CallWorker
+
+    body = _start_call(client, application_id).json()
+    (worker or CallWorker()).drain()
+
+    detail = client.get(f"/api/calls/{body['call']['id']}")
+    assert detail.status_code == 200, detail.text
+    body["call"] = detail.json()
+    return body
 
 
 @pytest.fixture()
@@ -66,7 +89,15 @@ def test_disclosure_is_the_first_agent_turn(client, ready_application):
     payload = client.get(f"/api/calls/{call['id']}/transcript").json()
 
     agent_turns = [t for t in payload["turns"] if t["speaker"] == "ai_agent"]
-    assert "AI screening assistant" in agent_turns[0]["text"]
+    first = agent_turns[0]["text"].lower()
+
+    # The disclosure must name the AI nature of the call *before* any question.
+    # The M1 wording ("AI screening assistant") was replaced by the approved M2
+    # script, so the assertion is on the properties that must hold rather than on
+    # a sentence that no longer exists.
+    assert "ai assistant" in first or "artificial intelligence" in first
+    assert "not a person" in first
+    assert "stop" in first
     assert call["ai_disclosure_status"] == "disclosed"
 
 
@@ -136,7 +167,7 @@ def test_second_call_allowed_after_completion(client, ready_application):
         "/api/calls/start",
         json={"application_id": application_id, "ai_disclosure_acknowledged": True},
     )
-    assert response.status_code == 201
+    assert response.status_code == 202
     assert response.json()["call"]["id"] != first["id"]
 
 
@@ -177,12 +208,19 @@ def test_call_in_progress_conflict_is_reported(client, ready_application, db):
         json={"application_id": application_id, "ai_disclosure_acknowledged": True},
     )
     assert response.status_code == 409
-    assert "already in progress" in response.json()["error"]["message"]
+    assert "already active" in response.json()["error"]["message"]
 
 
 def test_mock_engine_is_deterministic(ready_application):
-    """The same inputs must produce the same synthetic answers."""
-    from app.adapters.mock_dograh import MockDograhAdapter
+    """The same inputs must produce the same synthetic answers.
+
+    M1 called ``run_conversation`` and got a finished result synchronously. The M2
+    adapter splits that into ``initiate`` (returns a run id) and ``fetch_run``
+    (returns the canonical snapshot), so determinism is asserted across the new
+    two-step interface.
+    """
+    from app.adapters.base import InitiateCallRequest
+    from app.adapters.mock_dograh import MockDograhAdapter, reset_mock_store
 
     questions = [
         {"field_key": "notice_period", "question_text": "What is your notice period?",
@@ -191,29 +229,41 @@ def test_mock_engine_is_deterministic(ready_application):
          "display_order": 2},
     ]
 
-    adapter = MockDograhAdapter()
-    first = adapter.run_conversation(
-        external_call_id="fixed-id",
-        questions=questions,
-        candidate_name="Fixed Name",
-        job_title="Fixed Job",
-    )
-    second = adapter.run_conversation(
-        external_call_id="fixed-id",
-        questions=questions,
-        candidate_name="Fixed Name",
-        job_title="Fixed Job",
-    )
+    def answers_for(call_id: int) -> list[str]:
+        adapter = MockDograhAdapter()
+        result = adapter.initiate(
+            InitiateCallRequest(
+                draven_call_id=call_id,
+                candidate_first_name="Fixed",
+                candidate_phone="+919000020003",
+                job_title="Fixed Job",
+                questions=questions,
+                recording_permitted=False,
+            )
+        )
+        snapshot = adapter.fetch_run(result.external_call_id)
+        return [a.answer for a in snapshot.answers]
 
-    assert [a.answer for a in first.answers] == [a.answer for a in second.answers]
+    # Answers are seeded from the call's own identity, so the same candidate and
+    # call id must yield the same answers on a fresh adapter.
+    reset_mock_store()
+    first = answers_for(4242)
+    reset_mock_store()
+    second = answers_for(4242)
+    assert first == second
+    assert first, "the mock must actually produce answers"
 
 
-def test_mock_engine_never_claims_real_call():
-    from app.adapters.base import CallSessionResult
-    from app.adapters.mock_dograh import MockDograhAdapter
-    from app.domain_enums import CallOutcome, CallStatus
+def test_mock_engine_never_claims_real_call(client, ready_application):
+    """Every artifact of a simulated call must say so, in the transcript itself.
 
-    result = CallSessionResult(
-        status=CallStatus.COMPLETED, outcome=CallOutcome.SCREENING_COMPLETED, duration_seconds=42
-    )
-    assert "NO REAL TELEPHONE CALL OCCURRED" in result.transcript_text
+    The M1 test asserted this on ``CallSessionResult.transcript_text``, which no
+    longer exists. The property that matters is unchanged, so it is now asserted
+    against the transcript the worker actually stored.
+    """
+    body = _run_call(client, ready_application["application"]["id"])
+    transcript = body["call"]["transcript"]
+    assert transcript, "a completed simulated call must have a transcript"
+    assert "NO REAL TELEPHONE CALL OCCURRED" in transcript
+    assert body["call"]["is_simulated"] is True
+    assert body["call"]["recording_status"] == "disabled"

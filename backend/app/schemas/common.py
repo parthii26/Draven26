@@ -82,6 +82,19 @@ class MetadataResponse(BaseModel):
     screening_review_states: List[EnumOption]
     default_screening_fields: List[EnumOption]
 
+    # ---- M2 conversation facts, sourced from the single script definition ----
+    disclosure_text: str = Field(
+        default="",
+        description=(
+            "The exact AI disclosure the agent delivers. The UI must show this "
+            "text rather than its own paraphrase, so HR acknowledges what the "
+            "candidate will actually hear."
+        ),
+    )
+    script_version: str = ""
+    recording_enabled: bool = False
+    provider_recording_suppression_verified: bool = False
+
 
 class AuditEventOut(ORMModel):
     id: int

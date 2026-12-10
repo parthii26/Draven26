@@ -11,14 +11,21 @@ def completed_call(client, make_candidate, make_job, make_application):
     job = make_job(title="Correction Test Job")
     application = make_application(candidate["id"], job["id"])
 
+    # M2: the request queues the call, so the worker is driven explicitly before
+    # any answer can exist.
+    from app.services.worker import CallWorker
+
     response = client.post(
         "/api/calls/start",
         json={"application_id": application["id"], "ai_disclosure_acknowledged": True},
     )
-    assert response.status_code == 201, response.text
-    call = response.json()["call"]
+    assert response.status_code == 202, response.text
+    call_id = response.json()["call"]["id"]
 
-    answers = client.get(f"/api/calls/{call['id']}/answers").json()
+    CallWorker().drain()
+    call = client.get(f"/api/calls/{call_id}").json()
+
+    answers = client.get(f"/api/calls/{call_id}/answers").json()
     assert answers, "the simulated call should have produced answers"
     return {"call": call, "answers": answers, "application": application}
 

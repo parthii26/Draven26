@@ -24,9 +24,16 @@ import {
   PageHead,
   SimulatedBanner,
 } from "@/components/ui";
-import { ApiError, applicationApi, callApi, candidateApi, jobApi } from "@/lib/api";
+import {
+  ApiError,
+  applicationApi,
+  callApi,
+  candidateApi,
+  jobApi,
+  systemApi,
+} from "@/lib/api";
 import { permissionLabel, permissionTone, titleCase } from "@/lib/format";
-import type { Application, CandidateDetail, JobDetail } from "@/lib/types";
+import type { Application, CandidateDetail, JobDetail, Metadata } from "@/lib/types";
 
 const STAGES = ["review", "consent", "disclosure", "calling"] as const;
 type Stage = (typeof STAGES)[number];
@@ -49,6 +56,12 @@ function CallConsole() {
   const [starting, setStarting] = useState(false);
   const [callError, setCallError] = useState<string | null>(null);
   const [blockReasons, setBlockReasons] = useState<string[]>([]);
+  const [metadata, setMetadata] = useState<Metadata | null>(null);
+
+  // The disclosure preview must be the real script text, not a paraphrase.
+  useEffect(() => {
+    systemApi.metadata().then(setMetadata).catch(() => undefined);
+  }, []);
 
   const load = useCallback(() => {
     setLoading(true);
@@ -86,18 +99,18 @@ function CallConsole() {
     setStage("calling");
 
     try {
+      // M2 returns 202 with a *queued* call. The conversation has not happened
+      // yet; it runs in the background worker. Go straight to the call page, which
+      // polls until the call finishes rather than pretending a result exists.
       const result = await callApi.start(applicationId, true);
-      // Brief pause so the progress stage is perceptible, then go to review.
-      setTimeout(() => {
-        router.push(`/calls/${result.call.id}`);
-        router.refresh();
-      }, 900);
+      router.push(`/calls/${result.call.id}`);
+      router.refresh();
     } catch (err) {
       if (err instanceof ApiError) {
         setCallError(err.message);
         setBlockReasons(err.blockReasons);
       } else {
-        setCallError("The simulated call could not be started.");
+        setCallError("The screening call could not be queued.");
       }
       setStage("disclosure");
       setStarting(false);
@@ -410,11 +423,15 @@ function CallConsole() {
                     <div className="card-body">
                       <div className="label mb-1">Disclosure the agent will deliver</div>
                       <p style={{ margin: 0, fontStyle: "italic" }}>
-                        “This is an automated AI screening assistant calling on
-                        behalf of the recruitment team. This conversation is
-                        conducted by an AI system, not a human. You may ask to speak
-                        to a person or end the call at any time.”
+                        “{metadata?.disclosure_text ||
+                          "The exact disclosure will be loaded from the call script."}”
                       </p>
+                      {metadata?.script_version ? (
+                        <div className="stat-hint mt-1">
+                          Script version {metadata.script_version}. This is the
+                          verbatim text the agent delivers, not a summary.
+                        </div>
+                      ) : null}
                     </div>
                   </div>
 

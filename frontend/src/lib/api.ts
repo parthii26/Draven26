@@ -291,11 +291,21 @@ export const callApi = {
 
   get: (id: number) => request<CallDetail>(`/calls/${id}`),
 
+  /**
+   * Queue a screening call.
+   *
+   * Returns **202 Accepted** with a call in status `queued` and no transcript.
+   * M1 ran the whole simulated conversation inside this request; M2 does not,
+   * because a real call lasts minutes. Callers must poll `callApi.get(id)` rather
+   * than rendering a result from this response.
+   */
   start: (applicationId: number, acknowledged = true) =>
     request<{
       call: Call;
       disclosure_message: string;
       simulated_notice: string;
+      queued: boolean;
+      poll_url: string;
     }>("/calls/start", {
       method: "POST",
       body: JSON.stringify({
@@ -303,6 +313,34 @@ export const callApi = {
         ai_disclosure_acknowledged: acknowledged,
       }),
     }),
+
+  /** Cancel an active call. Refused with 409 once the call has finished. */
+  cancel: (id: number, reason = "Cancelled by the recruitment team.") =>
+    request<CallDetail>(`/calls/${id}/cancel`, {
+      method: "POST",
+      body: JSON.stringify({ reason, actor: "local-hr-user" }),
+    }),
+
+  /** Fetch the canonical provider result now, instead of waiting for the worker. */
+  reconcile: (id: number) =>
+    request<{
+      call_id: number;
+      applied: boolean;
+      reason: string;
+      retryable: boolean;
+      simulated_notice: string;
+    }>(`/calls/${id}/reconcile`, { method: "POST" }),
+
+  /** Replay stored notifications; proves replay protection is idempotent. */
+  replayWebhooks: (id: number) =>
+    request<{
+      call_id: number;
+      events_seen: number;
+      events_queued: number;
+      duplicates_skipped: number;
+      simulated_notice: string;
+    }>(`/calls/${id}/replay-webhooks`, { method: "POST" }),
+
 
   transcript: (id: number) =>
     request<{
@@ -313,7 +351,13 @@ export const callApi = {
       call_outcome: string | null;
       duration_seconds: number | null;
       transcript: string | null;
-      turns: { index: number; speaker: string; text: string; at_seconds: number }[];
+      turns: {
+        index: number;
+        turn_index?: number | null;
+        speaker: string;
+        text: string;
+        at_seconds: number;
+      }[];
       transcript_path: string | null;
     }>(`/calls/${id}/transcript`),
 

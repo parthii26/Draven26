@@ -22,9 +22,9 @@ from __future__ import annotations
 
 import logging
 from dataclasses import dataclass
-from typing import Callable, List
+from typing import Callable, List, Optional
 
-from sqlalchemy import Engine, text
+from sqlalchemy import Engine, inspect, text
 from sqlalchemy.orm import Session
 
 from app.db import Base, engine as default_engine
@@ -40,6 +40,13 @@ class Migration:
     version: int
     name: str
     up: Callable[[Engine], None]
+    #: Optional reversal. Provided where a migration can be undone without data
+    #: loss; ``None`` marks an irreversible migration (a no-op is used instead).
+    down: Optional[Callable[[Engine], None]] = None
+
+    @property
+    def reversible(self) -> bool:
+        return self.down is not None
 
 
 # --------------------------------------------------------------------- #
@@ -50,8 +57,108 @@ def _migration_001_initial(engine: Engine) -> None:
     Base.metadata.create_all(bind=engine)
 
 
+#: Columns added to ``calls`` by migration 002, with the SQL type used when the
+#: column has to be added to an existing table. Names match the ORM exactly.
+_M2_CALL_COLUMNS: tuple[tuple[str, str, str], ...] = (
+    ("blocked_reason", "VARCHAR(40)", "NULL"),
+    ("finished_at", "TIMESTAMP", "NULL"),
+    ("failure_reason", "TEXT", "NULL"),
+    ("attempts", "INTEGER", "NOT NULL DEFAULT 0"),
+    ("termination_detail", "TEXT", "NULL"),
+    ("reconciliation_state", "VARCHAR(20)", "NOT NULL DEFAULT 'not_needed'"),
+    ("reconciled_at", "TIMESTAMP", "NULL"),
+    ("provider_disposition", "VARCHAR(80)", "NULL"),
+    ("ai_permission_withdrawn_at", "TIMESTAMP", "NULL"),
+    ("transcript_state", "VARCHAR(20)", "NOT NULL DEFAULT 'pending'"),
+    ("extraction_state", "VARCHAR(20)", "NOT NULL DEFAULT 'pending'"),
+    ("dial_may_have_happened", "BOOLEAN", "NOT NULL DEFAULT 0"),
+)
+
+
+def _migration_002_async_calls(engine: Engine) -> None:
+    """Add the asynchronous-call schema.
+
+    Three parts:
+
+    1. ``create_all`` — creates the four new tables (``call_jobs``,
+       ``call_state_transitions``, ``call_events``, ``transcript_entries``).
+       ``checkfirst`` semantics are inherent to ``create_all``, so this is safe
+       to re-run.
+    2. Additive ``ALTER TABLE calls ADD COLUMN`` for each new column. Guarded by
+       an inspector check so an existing database gets them exactly once, and a
+       fresh one (already created complete by ``create_all``) gets nothing.
+    3. New indexes on ``calls``, which ``create_all`` creates on a fresh database
+       but which must be added explicitly on an existing one.
+
+    Deliberately additive only: no column is dropped, narrowed or retyped, so a
+    database at version 1 keeps every row it had.
+    """
+    from app import models
+    from app.db import Base
+
+    # (1) New tables. ``create_all`` skips tables that already exist.
+    _ = models
+    Base.metadata.create_all(bind=engine)
+
+    inspector = inspect(engine)
+    if "calls" not in inspector.get_table_names():
+        return
+
+    existing = {column["name"] for column in inspector.get_columns("calls")}
+
+    # (2) Additive columns on an existing calls table.
+    with engine.begin() as connection:
+        for name, sql_type, constraint in _M2_CALL_COLUMNS:
+            if name in existing:
+                continue
+            connection.execute(
+                text(f"ALTER TABLE calls ADD COLUMN {name} {sql_type} {constraint}")
+            )
+
+        # (3) Indexes. ``CREATE INDEX IF NOT EXISTS`` is understood by both
+        # SQLite and PostgreSQL (PostgreSQL since 9.5).
+        connection.execute(
+            text(
+                "CREATE INDEX IF NOT EXISTS ix_calls_status_created "
+                "ON calls (call_status, created_at)"
+            )
+        )
+        connection.execute(
+            text(
+                "CREATE INDEX IF NOT EXISTS ix_calls_external_id "
+                "ON calls (external_call_id)"
+            )
+        )
+
+
+def _migration_002_down(engine: Engine) -> None:
+    """Reverse migration 002 as far as is safe.
+
+    The four new tables are dropped, and the indexes this migration created are
+    removed. The added columns are **left in place**: SQLite before 3.35 cannot
+    drop a column, and dropping them on PostgreSQL would discard data. Leaving
+    unused nullable columns is harmless; losing call history is not.
+    """
+    from app.db import Base
+
+    with engine.begin() as connection:
+        connection.execute(text("DROP INDEX IF EXISTS ix_calls_external_id"))
+        connection.execute(text("DROP INDEX IF EXISTS ix_calls_status_created"))
+
+    for table_name in (
+        "transcript_entries",
+        "call_events",
+        "call_state_transitions",
+        "call_jobs",
+    ):
+        table = Base.metadata.tables.get(table_name)
+        if table is not None:
+            table.drop(bind=engine, checkfirst=True)
+
+
 MIGRATIONS: List[Migration] = [
     Migration(1, "initial_schema", _migration_001_initial),
+    Migration(2, "async_calls", _migration_002_async_calls, _migration_002_down),
 ]
 
 LATEST_VERSION: int = max(m.version for m in MIGRATIONS)
@@ -81,6 +188,35 @@ def current_version(engine: Engine | None = None) -> int:
     return int(row[0]) if row and row[0] is not None else 0
 
 
+def _reconcile_schema(engine: Engine, *, upto: int, verbose: bool = False) -> None:
+    """Re-apply the idempotent parts of already-recorded migrations.
+
+    Every migration's ``up`` is written to be safe to run more than once
+    (``create_all``, inspector-guarded ``ALTER``, ``CREATE INDEX IF NOT EXISTS``),
+    so re-running them costs a few catalog reads and cannot corrupt anything.
+
+    This closes a real failure mode: a developer's database reaches version 2 one
+    day, a new column is added to migration 2 the next, and the version check alone
+    would skip it forever — the application would then crash on start-up with
+    ``no such column``. Running the reconciliation makes the schema converge on the
+    current code without a manual step.
+    """
+    for migration in sorted(MIGRATIONS, key=lambda m: m.version):
+        if migration.version > upto:
+            continue
+        try:
+            migration.up(engine)
+        except Exception:  # pragma: no cover - defensive
+            # A failed reconciliation must not stop the application from starting:
+            # the version table is intact and a real migration would be needed.
+            logger.exception(
+                "Schema reconciliation for migration %s failed; continuing",
+                migration.version,
+            )
+    if verbose:
+        logger.debug("Schema reconciled up to version %s.", upto)
+
+
 def init_db(engine: Engine | None = None, *, verbose: bool = True) -> int:
     """Apply all pending migrations. Idempotent. Returns the final version."""
     eng = engine or default_engine
@@ -91,6 +227,13 @@ def init_db(engine: Engine | None = None, *, verbose: bool = True) -> int:
     if not pending:
         if verbose:
             logger.info("Schema already at version %s — nothing to apply.", applied)
+        # Even at the latest version, reconcile the objects each migration owns.
+        # A version number alone is not proof that every object exists: a database
+        # created moments before a migration gained a new column is stamped at the
+        # latest version but lacks that column, and would otherwise fail at runtime
+        # with "no such column" on start-up. The migration bodies are written to be
+        # idempotent precisely so they can be re-applied this way.
+        _reconcile_schema(eng, upto=applied, verbose=verbose)
         return applied
 
     for migration in pending:

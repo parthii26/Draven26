@@ -79,14 +79,23 @@ def _clean_tables():
             Application,
             AuditEvent,
             Call,
+            CallEvent,
+            CallJob,
+            CallStateTransition,
             Candidate,
             Job,
             ScreeningAnswer,
             ScreeningQuestion,
+            TranscriptEntry,
         )
 
-        # Delete children before parents.
+        # Delete children before parents. The M2 tables must come before Call:
+        # they carry foreign keys into it, and SQLite enforces them.
         for model in (
+            CallStateTransition,
+            CallEvent,
+            TranscriptEntry,
+            CallJob,
             ScreeningAnswer,
             Call,
             Application,
@@ -107,6 +116,46 @@ def _clean_tables():
     calls_dir = settings.storage_path / "calls"
     if calls_dir.exists():
         shutil.rmtree(calls_dir, ignore_errors=True)
+
+
+@pytest.fixture(autouse=True)
+def _no_background_worker(monkeypatch):
+    """Never let the polling thread run during tests.
+
+    The thread would race every assertion about intermediate states: a test that
+    wants to observe a *queued* call cannot do so if a worker drains the queue
+    between the request and the assertion. Tests that want work to happen call
+    ``worker.drain()`` explicitly, which also makes failures reproducible.
+    """
+    from app.config import settings
+
+    monkeypatch.setattr(settings, "call_worker_enabled", False, raising=False)
+
+    from app.services import worker as worker_module
+
+    worker_module.reset_worker()
+    yield
+    worker_module.reset_worker()
+
+
+@pytest.fixture()
+def worker():
+    """A worker bound to the test database, for driving jobs by hand."""
+    from app.services.worker import CallWorker
+
+    return CallWorker(worker_id="test-worker")
+
+
+@pytest.fixture(autouse=True)
+def _reset_mock_engine():
+    """Clear the mock provider's in-process run store between tests."""
+    from app.adapters.mock_dograh import reset_adapter_singleton, reset_mock_store
+
+    reset_mock_store()
+    reset_adapter_singleton()
+    yield
+    reset_mock_store()
+    reset_adapter_singleton()
 
 
 # --------------------------------------------------------------------- #

@@ -44,8 +44,10 @@ def test_metadata_returns_all_status_vocabulary(client):
     }
     assert expected == statuses
 
+    # M2 adds "withdrawn": a candidate can revoke AI processing mid-conversation,
+    # and that is a distinct state from "never granted" or "denied".
     perms = {item["value"] for item in body["permission_statuses"]}
-    assert perms == {"unknown", "granted", "denied"}
+    assert perms == {"unknown", "granted", "denied", "withdrawn"}
 
     # The twelve standard screening fields must be offered.
     assert len(body["default_screening_fields"]) == 12

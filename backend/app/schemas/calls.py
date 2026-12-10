@@ -13,9 +13,16 @@ from app.utils.normalization import clean_text
 
 
 class TranscriptTurn(BaseModel):
-    """One line of a simulated conversation."""
+    """One line of a simulated conversation.
+
+    ``turn_index`` is the stable evidence reference stored on each screening
+    answer, so an answer can be traced to the exact line it came from. ``index`` is
+    kept as the M1 name for the same value; both are emitted so older clients keep
+    working and new ones can rely on the reference that persists in the database.
+    """
 
     index: int
+    turn_index: Optional[int] = None
     speaker: str = Field(..., description="'ai_agent' | 'candidate' | 'system'")
     text: str
     at_seconds: float = 0.0
@@ -131,6 +138,26 @@ class CallOut(ORMModel):
     is_simulated: bool
     hr_notes: Optional[str] = None
 
+    # ---- M2 async lifecycle (read-only observability) ----
+    reconciliation_state: Optional[str] = Field(
+        default=None,
+        description="'pending' until the provider's canonical result has been applied.",
+    )
+    reconciled_at: Optional[datetime] = None
+    provider_disposition: Optional[str] = None
+    failure_reason: Optional[str] = None
+    termination_detail: Optional[str] = None
+    ai_permission_withdrawn_at: Optional[datetime] = None
+    blocked_reason: Optional[str] = None
+    attempts: int = 0
+    dial_may_have_happened: bool = Field(
+        default=False,
+        description=(
+            "A dial attempt ended without a confirmed outcome. The call will be "
+            "reconciled rather than re-dialled."
+        ),
+    )
+
     created_at: datetime
     updated_at: datetime
 
@@ -148,7 +175,12 @@ class CallDetail(CallOut):
 
 
 class CallStartResponse(BaseModel):
-    """Returned when a simulated call is created."""
+    """Returned when a call is **queued** (HTTP 202), not when it finishes.
+
+    ``call.call_status`` is ``queued`` and ``call.transcript`` is empty here. The
+    conversation has not happened yet — that is the point of the asynchronous
+    redesign. Clients must poll ``poll_url`` rather than assume a result.
+    """
 
     call: CallOut
     disclosure_message: str = Field(
@@ -156,6 +188,14 @@ class CallStartResponse(BaseModel):
         description="Text HR must confirm was delivered to the candidate at the start.",
     )
     simulated_notice: str
+    queued: bool = Field(
+        default=True,
+        description="Always true: the call has been durably queued, not executed.",
+    )
+    poll_url: str = Field(
+        default="",
+        description="Relative URL to poll for progress, e.g. '/calls/12'.",
+    )
 
 
 class CallCompleteResponse(BaseModel):
@@ -168,6 +208,35 @@ class CallCompleteResponse(BaseModel):
     )
 
 
+class CallCancelRequest(BaseModel):
+    reason: str = Field(
+        default="Cancelled by the recruitment team.",
+        max_length=500,
+        description="Recorded on the call and in the audit trail.",
+    )
+    actor: str = Field(default="local-hr-user", max_length=120)
+
+
+class CallReconcileResponse(BaseModel):
+    """Result of forcing a reconciliation pass for one call."""
+
+    call_id: int
+    applied: bool
+    reason: str
+    retryable: bool = False
+    simulated_notice: str
+
+
+class CallReplayResponse(BaseModel):
+    """Result of replaying stored webhook deliveries for one call."""
+
+    call_id: int
+    events_seen: int
+    events_queued: int
+    duplicates_skipped: int
+    simulated_notice: str
+
+
 class ReviewCompleteRequest(BaseModel):
     reviewed_by: str = Field(default="local-hr-user", max_length=120)
     hr_notes: Optional[str] = Field(default=None, max_length=4000)
@@ -178,12 +247,21 @@ class ReviewCompleteRequest(BaseModel):
 
 
 class RecordingStatusInfo(BaseModel):
-    """Never-ambiguous statement of recording availability for a call."""
+    """Never-ambiguous statement of recording availability for a call.
+
+    ``permitted`` and ``artifact_exists`` are separate fields on purpose. In M2
+    ``permitted`` may be true while ``artifact_exists`` is always false, because
+    recording is switched off at the build level. The UI needs both facts to
+    explain the situation instead of implying audio exists.
+    """
 
     call_id: int
     recording_status: str
     recording_permission_snapshot: str
     artifact_exists: bool
+    permitted: bool = False
+    recording_enabled: bool = False
+    provider_suppression_verified: bool = False
     message: str
     status_options: List[str] = Field(default_factory=list)
 

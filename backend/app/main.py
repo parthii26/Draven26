@@ -20,6 +20,7 @@ from app.api.routes import (
     dashboard,
     health,
     jobs,
+    webhooks,
 )
 from app.config import settings
 from app.errors import register_exception_handlers
@@ -35,13 +36,18 @@ DESCRIPTION = """
 Draven is an independent HR recruitment candidate-management and screening
 application.
 
-**M1 scope.** This build provides candidate management, job and screening-question
-configuration, application tracking, Excel import/export, an audit trail, and an
-**individual simulated screening call** engine.
+**M2 scope.** Candidates, jobs, screening questions, applications, imports, an
+audit trail, and an **asynchronous screening-call engine**. Starting a call
+returns ``202`` immediately; a durable worker places the call and reconciles the
+result from the provider's canonical API.
 
-**There is no real telephony in M1.** No calls are placed, no audio is captured,
-and no external AI or telephony provider is contacted. Every call record is marked
-`is_simulated: true` and every transcript carries a simulation banner.
+**There is still no real telephony in M2.** No calls are placed, no audio is
+captured, and no external provider is contacted. Every call is marked
+``is_simulated: true``. Recording is disabled for the whole milestone: no audio
+is captured, stored or claimed to exist, whatever permission the candidate gave.
+
+Webhook deliveries are treated as **notifications only**. A payload can never
+fabricate a screening answer, a call status or an outcome.
 
 **Authentication is not implemented.** This API is intended for single-user local
 development only. Do not expose it beyond localhost.
@@ -75,29 +81,68 @@ app.include_router(candidates.router, prefix=API_PREFIX)
 app.include_router(jobs.router, prefix=API_PREFIX)
 app.include_router(applications.router, prefix=API_PREFIX)
 app.include_router(calls.router, prefix=API_PREFIX)
+# The webhook receiver is a machine-facing endpoint: no CORS, no JSON envelope.
+app.include_router(webhooks.router, prefix=API_PREFIX)
 
 
 @app.on_event("startup")
 def on_startup() -> None:
-    """Prepare runtime directories and apply pending schema migrations."""
+    """Migrate the schema, recover stranded calls, then start the worker."""
     settings.ensure_directories()
     version = init_db(verbose=True)
+
+    # Recovery must run *before* the worker starts, so a call left mid-flight by
+    # the previous process is queued again rather than silently abandoned.
+    from app.db import session_scope
+    from app.services.worker import get_worker, recover_after_restart
+
+    with session_scope() as db:
+        recovery = recover_after_restart(db)
+
+    if settings.call_worker_enabled:
+        get_worker().start()
+    else:
+        logger.warning("CALL_WORKER_ENABLED is false: queued calls will not run.")
+
     logger.info(
         "Draven %s started — env=%s schema_version=%s call_provider=%s "
-        "(simulated calls only)",
+        "worker=%s recovered=%s recording_enabled=%s",
         __version__,
         settings.app_env,
         version,
         settings.call_provider,
+        settings.call_worker_enabled,
+        recovery["requeued"],
+        settings.recording_enabled,
     )
+
+    if settings.recording_enabled:  # pragma: no cover - guard
+        logger.error(
+            "RECORDING_ENABLED is true. Recording is disabled for all of M2; "
+            "see M2_VOICE_ENGINE_AUDIT.md §9 before enabling it."
+        )
+    if not settings.dograh_webhook_secret:
+        logger.warning(
+            "DOGRAH_WEBHOOK_SECRET is empty: the webhook receiver accepts "
+            "unauthenticated deliveries. Payloads are still never trusted, but "
+            "set a secret before exposing this API."
+        )
     if settings.auth_enabled:
         logger.warning(
-            "AUTH_ENABLED is true but authentication is not implemented in M1."
+            "AUTH_ENABLED is true but authentication is not implemented in M2."
         )
     else:
         logger.warning(
             "Authentication is DISABLED. Use this API on localhost only."
         )
+
+
+@app.on_event("shutdown")
+def on_shutdown() -> None:
+    """Stop the worker thread so shutdown is clean."""
+    from app.services.worker import reset_worker
+
+    reset_worker()
 
 
 @app.get("/", include_in_schema=False)
@@ -109,6 +154,8 @@ def root() -> JSONResponse:
             "docs": "/docs",
             "health": f"{API_PREFIX}/health",
             "simulated_calls_only": True,
+            "recording_enabled": settings.recording_enabled,
+            "call_worker_enabled": settings.call_worker_enabled,
             "authentication": "disabled (local development only)",
         }
     )

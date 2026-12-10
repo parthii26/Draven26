@@ -3,6 +3,18 @@
 from __future__ import annotations
 
 
+def _drain_worker() -> None:
+    """Run the durable queue to completion.
+
+    M2 makes call execution asynchronous, so any test that needs a *finished*
+    call must drive the worker. Kept as a tiny local helper rather than a fixture
+    so the reason it is needed is visible at each call site.
+    """
+    from app.services.worker import CallWorker
+
+    CallWorker().drain()
+
+
 def test_dashboard_starts_at_zero(client):
     body = client.get("/api/dashboard").json()
     assert body["total_candidates"] == 0
@@ -34,6 +46,7 @@ def test_dashboard_calls_completed_counts_simulated_calls(
         "/api/calls/start",
         json={"application_id": application["id"], "ai_disclosure_acknowledged": True},
     )
+    _drain_worker()
 
     body = client.get("/api/dashboard").json()
     assert body["calls_completed"] == 1
@@ -52,6 +65,7 @@ def test_dashboard_reports_hr_reviews_pending(
         "/api/calls/start",
         json={"application_id": application["id"], "ai_disclosure_acknowledged": True},
     )
+    _drain_worker()
 
     body = client.get("/api/dashboard").json()
     # A clean screening lands in HR review pending.
@@ -90,6 +104,7 @@ def test_audit_captures_full_lifecycle(client, make_candidate, make_job, make_ap
         "/api/calls/start",
         json={"application_id": application["id"], "ai_disclosure_acknowledged": True},
     ).json()["call"]
+    _drain_worker()
     answer = client.get(f"/api/calls/{call['id']}/answers").json()[0]
     client.patch(f"/api/calls/answers/{answer['id']}", json={"hr_answer": "Corrected."})
 
@@ -100,7 +115,11 @@ def test_audit_captures_full_lifecycle(client, make_candidate, make_job, make_ap
     assert "job.created" in actions
     assert "application.created" in actions
     assert "candidate.consent_updated" in actions
-    assert "call.started" in actions
+    # M2 renamed call.started to call.initiated (creation) and split the outcome
+    # recording into call.dialled + call.completed, because a call now has a
+    # queueing step and a dialling step that were not separate in M1.
+    assert "call.initiated" in actions
+    assert "call.dialled" in actions
     assert "call.completed" in actions
     assert "screening_answer.corrected" in actions
 

@@ -51,10 +51,55 @@ class Settings(BaseSettings):
     storage_root: str = "./storage"
     export_root: str = "./exports"
 
-    # ---------- Mock call engine ----------
+    # ---------- Call engine ----------
+    #: Which call engine to use. Only ``mock`` is permitted in M2. A real engine
+    #: is a later, separately-approved milestone.
     call_provider: str = "mock"
     mock_call_step_delay_seconds: float = 0.0
     mock_turns_per_question: int = 2
+
+    # ---------- Asynchronous call execution (M2) ----------
+    #: Run the durable worker in-process. Disable for tests that drive the
+    #: queue manually, or when a dedicated worker process is introduced.
+    call_worker_enabled: bool = True
+    #: How often the worker polls for claimable jobs.
+    call_worker_poll_seconds: float = 1.0
+    #: How many times a dial job is retried before it is dead-lettered.
+    call_job_max_attempts: int = 3
+    #: A claim older than this is considered abandoned by a crashed worker and
+    #: is eligible to be reclaimed.
+    call_job_stale_claim_seconds: int = 120
+    #: An active call older than this with no terminal event is failed by the
+    #: reconciler. Must exceed the longest plausible screening call.
+    call_stall_timeout_seconds: int = 900
+
+    #: Simulated duration of a mock conversation. The mock runs the whole
+    #: transcript in one step, so a short pause makes the async lifecycle
+    #: observable (queued -> initiating -> ringing -> answered -> in_progress)
+    #: without making tests slow.
+    mock_call_segment_seconds: float = 0.0
+
+    # ---------- Provider boundary (M2.4+; NOT ACTIVE) ----------
+    #: Base URL of a Dograh instance. Used only to build the fixed endpoint the
+    #: reconciler would call. No request is ever made in M2 — the mock provider
+    #: resolves everything locally. Never taken from a webhook body.
+    dograh_base_url: str = ""
+    #: Shared secret a future Dograh webhook must present. Empty disables the
+    #: receiver's authentication check, which is only safe because the receiver
+    #: never trusts payload content (see the webhook module).
+    dograh_webhook_secret: str = ""
+    #: API key for the authenticated provider pull. Deliberately unset in M2.
+    dograh_api_key: str = ""
+
+    # ---------- Remote-media / recording boundary (M2.4+) ----------
+    #: Master switch for accepting *provider-supplied* recordings. M2 is
+    #: record-disabled end to end, so this is False and the service refuses to
+    #: fetch an artifact even if a provider offers one.
+    recording_enabled: bool = False
+    #: Whether the configured provider can suppress recording at source. M2 has
+    #: no verified answer for this, so it is recorded as unverified and surfaced
+    #: to the UI. Live activation must stay blocked until both layers are proven.
+    provider_recording_suppression_verified: bool = False
 
     # ---------- Uploads ----------
     max_upload_mb: int = 10
@@ -72,20 +117,35 @@ class Settings(BaseSettings):
 
     @field_validator("call_provider")
     @classmethod
-    def _only_mock_in_m1(cls, value: str) -> str:
-        """M1 ships a simulated call engine only.
+    def _validate_provider(cls, value: str) -> str:
+        """Allow only a known engine name.
 
-        Refuse to start with a real provider configured: no real PSTN calling,
-        Dograh, Vobiz, Deepgram, Groq or TTS provider may be activated in M1.
+        M2 ships a simulated call engine only. A positive allow-list replaces
+        the M1 check so unknown values are still refused at startup, while the
+        placeholder for the next milestone is already named.
         """
         normalised = value.strip().lower()
         if normalised != "mock":
             raise ValueError(
-                f"CALL_PROVIDER={value!r} is not permitted. M1 supports only "
+                f"CALL_PROVIDER={value!r} is not permitted. M2 supports only "
                 "'mock' (simulated calls). Real providers are out of scope "
                 "until a later milestone is explicitly approved."
             )
         return normalised
+
+    @field_validator("call_job_max_attempts")
+    @classmethod
+    def _sane_attempts(cls, value: int) -> int:
+        if value < 1:
+            raise ValueError("CALL_JOB_MAX_ATTEMPTS must be at least 1.")
+        return value
+
+    @field_validator("call_worker_poll_seconds")
+    @classmethod
+    def _sane_poll(cls, value: float) -> float:
+        if value <= 0:
+            raise ValueError("CALL_WORKER_POLL_SECONDS must be positive.")
+        return value
 
     # ------------------------------------------------------------------ #
     # Resolved paths

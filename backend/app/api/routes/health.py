@@ -11,6 +11,7 @@ from app import __version__
 from app.api import deps  # noqa: F401  (kept for symmetry / future use)
 from app.config import settings
 from app.db import get_db
+from app.adapters.conversation import SCRIPT_VERSION, disclosure_text
 from app.domain_enums import (
     AiDisclosureStatus,
     CallOutcome,
@@ -96,4 +97,10 @@ def metadata() -> MetadataResponse:
             EnumOption(value=q.field_key, label=q.field_key.replace("_", " ").title())
             for q in DEFAULT_SCREENING_QUESTIONS
         ],
+        # Sourced from the conversation script itself, not restated here. If the
+        # script changes, the text HR acknowledges changes with it.
+        disclosure_text=disclosure_text(""),
+        script_version=SCRIPT_VERSION,
+        recording_enabled=settings.recording_enabled,
+        provider_recording_suppression_verified=settings.provider_recording_suppression_verified,
     )

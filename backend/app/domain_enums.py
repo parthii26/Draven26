@@ -155,15 +155,34 @@ BLOCKING_STATUSES: frozenset[RecruitmentStatus] = frozenset(
 
 
 class CallStatus(StrEnum):
-    """Lifecycle of a screening call (simulated in M1)."""
+    """Lifecycle of a screening call.
 
+    M1 had seven states and completed the whole call inside one request. M2 adds
+    the states a real asynchronous call needs: the call now outlives the HTTP
+    request that started it, so every intermediate state is observable and
+    persisted.
+
+    Progression is validated by :mod:`app.services.call_lifecycle`, which allows
+    forward movement only and refuses to overwrite a terminal state.
+    """
+
+    CREATED = "created"
     QUEUED = "queued"
+    INITIATING = "initiating"
     RINGING = "ringing"
+    ANSWERED = "answered"
     IN_PROGRESS = "in_progress"
+
+    # ---- Terminal states ----
     COMPLETED = "completed"
     NO_ANSWER = "no_answer"
     BUSY = "busy"
     FAILED = "failed"
+    CANCELLED = "cancelled"
+    CALLBACK_REQUESTED = "callback_requested"
+    AI_PROCESSING_WITHDRAWN = "ai_processing_withdrawn"
+    NOT_INTERESTED = "not_interested"
+    DO_NOT_CONTACT = "do_not_contact"
 
     @property
     def label(self) -> str:
@@ -173,29 +192,84 @@ class CallStatus(StrEnum):
     def is_final(self) -> bool:
         return self in FINAL_CALL_STATUSES
 
+    @property
+    def is_active(self) -> bool:
+        """True while the call may still change state on its own."""
+        return self not in FINAL_CALL_STATUSES
+
+    @property
+    def rank(self) -> int:
+        """Position in the forward progression. Terminal states have no rank."""
+        return _CALL_STATUS_RANK[self]
+
 
 _CALL_STATUS_LABELS = {
+    CallStatus.CREATED: "Created",
     CallStatus.QUEUED: "Queued",
+    CallStatus.INITIATING: "Initiating",
     CallStatus.RINGING: "Ringing",
+    CallStatus.ANSWERED: "Answered",
     CallStatus.IN_PROGRESS: "In progress",
     CallStatus.COMPLETED: "Completed",
     CallStatus.NO_ANSWER: "No answer",
     CallStatus.BUSY: "Busy",
     CallStatus.FAILED: "Failed",
+    CallStatus.CANCELLED: "Cancelled",
+    CallStatus.CALLBACK_REQUESTED: "Callback requested",
+    CallStatus.AI_PROCESSING_WITHDRAWN: "AI processing withdrawn",
+    CallStatus.NOT_INTERESTED: "Not interested",
+    CallStatus.DO_NOT_CONTACT: "Do not contact",
 }
 
+#: Forward progression order. Anything not listed here is terminal.
+_CALL_STATUS_RANK = {
+    CallStatus.CREATED: 0,
+    CallStatus.QUEUED: 1,
+    CallStatus.INITIATING: 2,
+    CallStatus.RINGING: 3,
+    CallStatus.ANSWERED: 4,
+    CallStatus.IN_PROGRESS: 5,
+}
+
+#: States after which a call can never change again.
 FINAL_CALL_STATUSES: frozenset[CallStatus] = frozenset(
     {
         CallStatus.COMPLETED,
         CallStatus.NO_ANSWER,
         CallStatus.BUSY,
         CallStatus.FAILED,
+        CallStatus.CANCELLED,
+        CallStatus.CALLBACK_REQUESTED,
+        CallStatus.AI_PROCESSING_WITHDRAWN,
+        CallStatus.NOT_INTERESTED,
+        CallStatus.DO_NOT_CONTACT,
     }
+)
+
+#: States reachable before the call is connected to the candidate.
+PRECONNECT_CALL_STATUSES: frozenset[CallStatus] = frozenset(
+    {
+        CallStatus.CREATED,
+        CallStatus.QUEUED,
+        CallStatus.INITIATING,
+        CallStatus.RINGING,
+    }
+)
+
+#: States in which a candidate conversation produced (or could produce) answers.
+CONVERSATION_CALL_STATUSES: frozenset[CallStatus] = frozenset(
+    {CallStatus.ANSWERED, CallStatus.IN_PROGRESS}
 )
 
 
 class CallOutcome(StrEnum):
-    """Business outcome of a completed simulated conversation."""
+    """Business outcome of a call.
+
+    Only these values ever reach ``Call.call_outcome``. Dispositions reported by
+    an engine are mapped onto this closed set; an unrecognised disposition maps
+    to ``PARTIAL_SCREENING`` (routes to human review, asserts nothing) rather
+    than being stored verbatim.
+    """
 
     SCREENING_COMPLETED = "screening_completed"
     CANDIDATE_NOT_INTERESTED = "candidate_not_interested"
@@ -204,10 +278,17 @@ class CallOutcome(StrEnum):
     NO_ANSWER = "no_answer"
     BUSY = "busy"
     FAILED = "failed"
+    CANCELLED = "cancelled"
+    AI_PROCESSING_WITHDRAWN = "ai_processing_withdrawn"
 
     @property
     def label(self) -> str:
         return _OUTCOME_LABELS[self]
+
+    @property
+    def implies_screening_answers(self) -> bool:
+        """Whether answers from this call may be shown as screening results."""
+        return self in ANSWER_PRODUCING_OUTCOMES
 
 
 _OUTCOME_LABELS = {
@@ -218,7 +299,19 @@ _OUTCOME_LABELS = {
     CallOutcome.NO_ANSWER: "No answer",
     CallOutcome.BUSY: "Busy",
     CallOutcome.FAILED: "Call failed",
+    CallOutcome.CANCELLED: "Cancelled",
+    CallOutcome.AI_PROCESSING_WITHDRAWN: "AI processing withdrawn by candidate",
 }
+
+#: Outcomes that may legitimately carry screening answers into HR review.
+ANSWER_PRODUCING_OUTCOMES: frozenset[CallOutcome] = frozenset(
+    {
+        CallOutcome.SCREENING_COMPLETED,
+        CallOutcome.PARTIAL_SCREENING,
+        CallOutcome.CALL_BACK_REQUESTED,
+        CallOutcome.CANDIDATE_NOT_INTERESTED,
+    }
+)
 
 
 class RecordingStatus(StrEnum):
@@ -308,14 +401,20 @@ _SCREENING_REVIEW_LABELS = {
 
 
 class PermissionStatus(StrEnum):
-    """Three-state permission field.
+    """Permission field.
 
     ``UNKNOWN`` is a genuine, distinct state — never treat it as granted.
+
+    ``WITHDRAWN`` is recorded when a candidate revokes AI-processing consent
+    during a call. It is deliberately distinct from ``DENIED``: a withdrawal
+    happened at a known point in a known call, is reversible only by an explicit
+    re-grant, and must never be inferred from silence.
     """
 
     UNKNOWN = "unknown"
     GRANTED = "granted"
     DENIED = "denied"
+    WITHDRAWN = "withdrawn"
 
     @property
     def label(self) -> str:
@@ -325,14 +424,231 @@ class PermissionStatus(StrEnum):
     def is_granted(self) -> bool:
         return self is PermissionStatus.GRANTED
 
+    @property
+    def permits_ai_call(self) -> bool:
+        """Only an explicit grant permits an AI screening call."""
+        return self is PermissionStatus.GRANTED
+
 
 _PERMISSION_LABELS = {
     PermissionStatus.UNKNOWN: "Not recorded",
     PermissionStatus.GRANTED: "Granted",
     PermissionStatus.DENIED: "Denied",
+    PermissionStatus.WITHDRAWN: "Withdrawn during call",
 }
 
 
 def label_map(enum_cls: Iterable) -> dict[str, str]:
     """Return ``{value: label}`` for an enum, for API metadata endpoints."""
     return {member.value: member.label for member in enum_cls}  # type: ignore[attr-defined]
+
+
+# ===================================================================== #
+# M2 — asynchronous call lifecycle
+# ===================================================================== #
+class CallJobState(StrEnum):
+    """Durable work-queue state for one call.
+
+    A job is the unit of retryable work: it survives a process restart because
+    it lives in the database, not in memory.
+    """
+
+    PENDING = "pending"
+    CLAIMED = "claimed"
+    RUNNING = "running"
+    SUCCEEDED = "succeeded"
+    FAILED = "failed"
+    CANCELLED = "cancelled"
+    DEAD_LETTER = "dead_letter"
+
+    @property
+    def label(self) -> str:
+        return _JOB_STATE_LABELS[self]
+
+    @property
+    def is_terminal(self) -> bool:
+        return self in _TERMINAL_JOB_STATES
+
+    @property
+    def is_claimable(self) -> bool:
+        return self is CallJobState.PENDING
+
+
+_JOB_STATE_LABELS = {
+    CallJobState.PENDING: "Pending",
+    CallJobState.CLAIMED: "Claimed",
+    CallJobState.RUNNING: "Running",
+    CallJobState.SUCCEEDED: "Succeeded",
+    CallJobState.FAILED: "Failed",
+    CallJobState.CANCELLED: "Cancelled",
+    CallJobState.DEAD_LETTER: "Dead letter (retries exhausted)",
+}
+
+_TERMINAL_JOB_STATES: frozenset[CallJobState] = frozenset(
+    {
+        CallJobState.SUCCEEDED,
+        CallJobState.FAILED,
+        CallJobState.CANCELLED,
+        CallJobState.DEAD_LETTER,
+    }
+)
+
+
+class CallJobKind(StrEnum):
+    """What a queued job is for."""
+
+    #: Dial the candidate and drive the conversation to completion.
+    DIAL = "dial"
+    #: Re-fetch the canonical provider result after a lost or failed webhook.
+    RECONCILE = "reconcile"
+
+    @property
+    def label(self) -> str:
+        return self.value
+
+
+class EventProcessingState(StrEnum):
+    """How far one inbound webhook notification has been processed."""
+
+    #: Stored, not yet reconciled against the canonical provider result.
+    RECEIVED = "received"
+    #: Fetching the canonical result from the provider.
+    RECONCILING = "reconciling"
+    #: Canonical result fetched and applied.
+    PROCESSED = "processed"
+    #: A duplicate of an already-processed notification. Retained, never applied.
+    DUPLICATE = "duplicate"
+    #: No matching Draven call, or the run does not belong to it.
+    REJECTED = "rejected"
+    #: Processing failed; retryable.
+    FAILED = "failed"
+
+    @property
+    def label(self) -> str:
+        return _EVENT_STATE_LABELS[self]
+
+    @property
+    def is_terminal(self) -> bool:
+        return self in _TERMINAL_EVENT_STATES
+
+
+_EVENT_STATE_LABELS = {
+    EventProcessingState.RECEIVED: "Received",
+    EventProcessingState.RECONCILING: "Reconciling",
+    EventProcessingState.PROCESSED: "Processed",
+    EventProcessingState.DUPLICATE: "Duplicate (ignored)",
+    EventProcessingState.REJECTED: "Rejected",
+    EventProcessingState.FAILED: "Failed",
+}
+
+_TERMINAL_EVENT_STATES: frozenset[EventProcessingState] = frozenset(
+    {
+        EventProcessingState.PROCESSED,
+        EventProcessingState.DUPLICATE,
+        EventProcessingState.REJECTED,
+    }
+)
+
+
+class TranscriptState(StrEnum):
+    """Ingestion state of a call's transcript."""
+
+    PENDING = "pending"
+    INGESTED = "ingested"
+    EMPTY = "empty"
+    #: Not ingested on purpose — e.g. AI processing was withdrawn.
+    SKIPPED = "skipped"
+    FAILED = "failed"
+
+    @property
+    def label(self) -> str:
+        return _TRANSCRIPT_STATE_LABELS[self]
+
+
+_TRANSCRIPT_STATE_LABELS = {
+    TranscriptState.PENDING: "Pending",
+    TranscriptState.INGESTED: "Ingested",
+    TranscriptState.EMPTY: "Empty (no dialogue)",
+    TranscriptState.SKIPPED: "Skipped",
+    TranscriptState.FAILED: "Failed",
+}
+
+
+class ExtractionState(StrEnum):
+    """Whether screening answers have been extracted for a call."""
+
+    PENDING = "pending"
+    EXTRACTED = "extracted"
+    #: Extraction withheld by design (withdrawal, or no conductor dialogue).
+    SKIPPED = "skipped"
+    FAILED = "failed"
+
+    @property
+    def label(self) -> str:
+        return _EXTRACTION_STATE_LABELS[self]
+
+
+_EXTRACTION_STATE_LABELS = {
+    ExtractionState.PENDING: "Pending",
+    ExtractionState.EXTRACTED: "Extracted",
+    ExtractionState.SKIPPED: "Not extracted",
+    ExtractionState.FAILED: "Failed",
+}
+
+
+class CallBlockReason(StrEnum):
+    """Why a call was refused before any dialling happened.
+
+    Stored on the audit trail (and surfaced to HR) so a blocked call always has
+    a stated reason rather than a bare error code.
+    """
+
+    DO_NOT_CONTACT = "do_not_contact"
+    APPLICATION_DO_NOT_CONTACT = "application_do_not_contact"
+    CONTACT_PERMISSION_MISSING = "contact_permission_missing"
+    CONTACT_PERMISSION_DENIED = "contact_permission_denied"
+    AI_PERMISSION_MISSING = "ai_permission_missing"
+    AI_PERMISSION_DENIED = "ai_permission_denied"
+    AI_PERMISSION_WITHDRAWN = "ai_permission_withdrawn"
+    DISCLOSURE_NOT_ACKNOWLEDGED = "disclosure_not_acknowledged"
+    NO_SCREENING_QUESTIONS = "no_screening_questions"
+    CALL_ALREADY_ACTIVE = "call_already_active"
+
+    @property
+    def label(self) -> str:
+        return _BLOCK_REASON_LABELS[self]
+
+
+_BLOCK_REASON_LABELS = {
+    CallBlockReason.DO_NOT_CONTACT: "Candidate is marked Do Not Contact",
+    CallBlockReason.APPLICATION_DO_NOT_CONTACT: "Application is marked Do Not Contact",
+    CallBlockReason.CONTACT_PERMISSION_MISSING: "Contact permission not recorded",
+    CallBlockReason.CONTACT_PERMISSION_DENIED: "Candidate declined contact",
+    CallBlockReason.AI_PERMISSION_MISSING: "AI-processing permission not recorded",
+    CallBlockReason.AI_PERMISSION_DENIED: "Candidate declined AI processing",
+    CallBlockReason.AI_PERMISSION_WITHDRAWN: "Candidate withdrew AI-processing permission",
+    CallBlockReason.DISCLOSURE_NOT_ACKNOWLEDGED: "AI disclosure not acknowledged by HR",
+    CallBlockReason.NO_SCREENING_QUESTIONS: "Job has no active screening questions",
+    CallBlockReason.CALL_ALREADY_ACTIVE: "A call is already active for this application",
+}
+
+
+class ReconciliationState(StrEnum):
+    """Reconciliation status of one Draven call against the provider."""
+
+    NOT_NEEDED = "not_needed"
+    PENDING = "pending"
+    CONFIRMED = "confirmed"
+    FAILED = "failed"
+
+    @property
+    def label(self) -> str:
+        return _RECONCILIATION_LABELS[self]
+
+
+_RECONCILIATION_LABELS = {
+    ReconciliationState.NOT_NEEDED: "Not required",
+    ReconciliationState.PENDING: "Awaiting reconciliation",
+    ReconciliationState.CONFIRMED: "Confirmed against provider",
+    ReconciliationState.FAILED: "Reconciliation failed",
+}

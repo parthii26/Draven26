@@ -10,6 +10,7 @@ from app.api.routes import (
     dashboard,
     health,
     jobs,
+    webhooks,
 )
 
 __all__ = [
@@ -19,4 +20,5 @@ __all__ = [
     "dashboard",
     "health",
     "jobs",
+    "webhooks",
 ]

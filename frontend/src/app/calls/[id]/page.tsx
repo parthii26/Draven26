@@ -38,6 +38,7 @@ import type {
   RecordingStatusInfo,
   ScreeningAnswer,
 } from "@/lib/types";
+import { isCallActive, type CallStatus } from "@/lib/types";
 
 const REVIEW_TONES: Record<string, string> = {
   pending: "badge-amber",
@@ -45,6 +46,34 @@ const REVIEW_TONES: Record<string, string> = {
   corrected: "badge-blue",
   flagged: "badge-purple",
 };
+
+/**
+ * Tone per call status.
+ *
+ * Written out rather than derived from `=== "completed"` because M2 has fifteen
+ * states and a single green/amber split would colour a withdrawal the same as a
+ * successful screening.
+ */
+const CALL_STATUS_TONES: Record<string, string> = {
+  created: "badge-neutral",
+  queued: "badge-blue",
+  initiating: "badge-blue",
+  ringing: "badge-blue",
+  answered: "badge-blue",
+  in_progress: "badge-blue",
+  completed: "badge-green",
+  no_answer: "badge-neutral",
+  busy: "badge-neutral",
+  failed: "badge-red",
+  cancelled: "badge-neutral",
+  callback_requested: "badge-purple",
+  ai_processing_withdrawn: "badge-amber",
+  not_interested: "badge-neutral",
+  do_not_contact: "badge-red",
+};
+
+const callStatusTone = (status: string): string =>
+  CALL_STATUS_TONES[status] ?? "badge-neutral";
 
 export default function CallReviewPage() {
   const params = useParams();
@@ -68,6 +97,7 @@ export default function CallReviewPage() {
 
   const [reviewing, setReviewing] = useState(false);
   const [reviewNotes, setReviewNotes] = useState("");
+  const [busy, setBusy] = useState(false);
 
   const load = useCallback(() => {
     setLoading(true);
@@ -90,6 +120,56 @@ export default function CallReviewPage() {
   useEffect(() => {
     systemApi.metadata().then(setMetadata).catch(() => undefined);
   }, []);
+
+  /**
+   * Poll while the call is still moving.
+   *
+   * A queued call has no transcript and no answers, so a page that loaded once
+   * would sit on an empty state forever. Polling stops as soon as the call
+   * reaches a terminal state, so a finished call costs nothing.
+   */
+  useEffect(() => {
+    if (!call || !isCallActive(call.call_status as CallStatus)) return;
+    const timer = setInterval(() => {
+      callApi
+        .get(id)
+        .then((fresh) => setCall(fresh))
+        .catch(() => undefined);
+    }, 2000);
+    return () => clearInterval(timer);
+  }, [call, id]);
+
+  async function fetchProviderResult() {
+    setBusy(true);
+    setMessage(null);
+    try {
+      const result = await callApi.reconcile(id);
+      setMessage(
+        result.applied
+          ? "The provider result was applied."
+          : `Nothing was applied: ${result.reason}`,
+      );
+      load();
+    } catch (err: unknown) {
+      setError(err instanceof ApiError ? err.message : "Could not reconcile the call.");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function cancelCall() {
+    setBusy(true);
+    setMessage(null);
+    try {
+      await callApi.cancel(id, "Cancelled from the call review screen.");
+      setMessage("The call was cancelled.");
+      load();
+    } catch (err: unknown) {
+      setError(err instanceof ApiError ? err.message : "Could not cancel the call.");
+    } finally {
+      setBusy(false);
+    }
+  }
 
   async function saveCorrection(answer: ScreeningAnswer, reviewStatus?: string) {
     setSavingId(answer.id);
@@ -221,11 +301,77 @@ export default function CallReviewPage() {
           </div>
         ) : null}
 
+        {/* ---- M2 lifecycle banners ---------------------------------- */}
+
+        {isCallActive(call.call_status as CallStatus) ? (
+          <div className="mb-2">
+            <Alert tone="info" title={`This call is ${titleCase(call.call_status)}`}>
+              The call is being handled in the background. This page refreshes
+              automatically; you can also fetch the provider result now or cancel
+              the call.
+              <div className="row mt-2" style={{ gap: "0.5rem" }}>
+                <button
+                  type="button"
+                  className="btn btn-secondary btn-sm"
+                  onClick={fetchProviderResult}
+                  disabled={busy}
+                >
+                  Fetch provider result
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-secondary btn-sm"
+                  onClick={cancelCall}
+                  disabled={busy}
+                >
+                  Cancel call
+                </button>
+              </div>
+            </Alert>
+          </div>
+        ) : null}
+
+        {call.call_status === "ai_processing_withdrawn" ? (
+          <div className="mb-2">
+            <Alert
+              tone="warning"
+              title="The candidate withdrew AI-processing permission"
+            >
+              This call stopped when the candidate asked to end it. No screening
+              answers and no transcript are retained for a withdrawn call, and no
+              AI call can be made until the candidate explicitly grants permission
+              again. The candidate is <strong>not</strong> marked Do Not Contact
+              by this event.
+              {call.ai_permission_withdrawn_at ? (
+                <div className="stat-hint mt-1">
+                  Withdrawn at {formatDateTime(call.ai_permission_withdrawn_at)}
+                </div>
+              ) : null}
+            </Alert>
+          </div>
+        ) : null}
+
+        {call.call_status === "failed" ? (
+          <div className="mb-2">
+            <Alert tone="error" title="This call failed">
+              {call.failure_reason ?? call.termination_detail ?? "No reason was recorded."}
+            </Alert>
+          </div>
+        ) : null}
+
+        {call.call_status === "cancelled" ? (
+          <div className="mb-2">
+            <Alert tone="warning" title="This call was cancelled">
+              {call.termination_detail ?? "It was cancelled before it finished."}
+            </Alert>
+          </div>
+        ) : null}
+
         <div className="stat-grid">
           <div className="stat">
             <div className="stat-label">Call status</div>
             <div className="stat-value" style={{ fontSize: "1.25rem", marginTop: "0.45rem" }}>
-              <Badge tone={call.call_status === "completed" ? "badge-green" : "badge-amber"}>
+              <Badge tone={callStatusTone(call.call_status)}>
                 {titleCase(call.call_status)}
               </Badge>
             </div>

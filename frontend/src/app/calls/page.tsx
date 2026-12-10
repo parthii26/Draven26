@@ -181,18 +181,35 @@ export default function CallingConsolePage() {
                           </td>
                           <td data-label="Last call">
                             {item.last_call_status ? (
-                              item.last_call_id ? (
-                                <Link
-                                  href={`/calls/${item.last_call_id}`}
-                                  className="text-sm"
+                              <>
+                                <Badge
+                                  tone={
+                                    item.last_call_status === "completed"
+                                      ? "badge-green"
+                                      : item.last_call_status === "failed" ||
+                                          item.last_call_status === "do_not_contact"
+                                        ? "badge-red"
+                                        : item.last_call_status ===
+                                            "ai_processing_withdrawn"
+                                          ? "badge-amber"
+                                          : "badge-neutral"
+                                  }
                                 >
-                                  {titleCase(item.last_call_status)}
-                                </Link>
-                              ) : (
-                                <span className="text-sm">
-                                  {titleCase(item.last_call_status)}
-                                </span>
-                              )
+                                  {item.last_call_id ? (
+                                    <Link href={`/calls/${item.last_call_id}`}>
+                                      {titleCase(item.last_call_status)}
+                                    </Link>
+                                  ) : (
+                                    titleCase(item.last_call_status)
+                                  )}
+                                </Badge>
+                                {item.last_call_status ===
+                                "ai_processing_withdrawn" ? (
+                                  <div className="stat-hint">
+                                    Permission withdrawn by candidate
+                                  </div>
+                                ) : null}
+                              </>
                             ) : (
                               <span className="muted">—</span>
                             )}
