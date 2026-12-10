@@ -153,6 +153,10 @@ def start_call(
             entity_label=candidate.full_name,
             actor=payload.hr_operator,
         )
+        # Commit before raising: get_db() rolls back on any exception, so an
+        # uncommitted refusal record would be silently discarded. The refusal
+        # must survive the 403 it describes.
+        db.commit()
         # Do Not Contact is a distinct, unambiguous refusal.
         code = "do_not_contact" if candidate.do_not_contact else "consent_required"
         raise ConsentError(

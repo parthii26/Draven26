@@ -66,7 +66,12 @@ def db():
 
 @pytest.fixture(autouse=True)
 def _clean_tables():
-    """Truncate every table between tests for isolation."""
+    """Truncate every table and clear call artifacts between tests for isolation.
+
+    Both are needed: truncating the tables resets the calls' integer ids, so
+    without clearing the storage tree a later test inherits a previous test's
+    ``call-000001`` artifact directory and asserts against stale files.
+    """
     yield
     session = SessionLocal()
     try:
@@ -94,6 +99,14 @@ def _clean_tables():
         session.commit()
     finally:
         session.close()
+
+    # Remove artifact directories so call ids restarting at 1 cannot inherit
+    # a previous test's transcript/recording files.
+    from app.config import settings
+
+    calls_dir = settings.storage_path / "calls"
+    if calls_dir.exists():
+        shutil.rmtree(calls_dir, ignore_errors=True)
 
 
 # --------------------------------------------------------------------- #
