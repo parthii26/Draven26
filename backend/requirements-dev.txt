@@ -1,0 +1,13 @@
+# Draven backend — development & test dependencies
+#
+# Install on top of requirements.txt:
+#   pip install -r requirements-dev.txt
+#
+# pytest-asyncio is intentionally NOT used. The test suite drives the app
+# through fastapi.testclient.TestClient, which is synchronous and needs no
+# async plugin, keeping the toolchain to a minimum.
+
+-r requirements.txt
+
+pytest==9.2.0
+httpx==0.29.0
