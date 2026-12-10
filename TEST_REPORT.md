@@ -2,7 +2,7 @@
 
 **Report date:** 2026-12-10 (updated after first execution)
 **Build:** `1.0.0-m1`
-**Verdict: PASS (backend) / CONDITIONAL PASS (frontend)** — see [§7](#7-verdict).
+**Verdict: PASS (backend) / CONDITIONAL PASS (frontend)** — see [§7](#7-verdict) and, for the redesign, [§8](#8-uiux-redesign-verification-commit-7d50716).
 
 > **Update:** dependencies were installed and the suite was executed. The
 > previous version of this report stated "119 written, 0 executed". That is no
@@ -445,3 +445,98 @@ Where the suite goes beyond "does the endpoint return 200":
 These are the assertions that matter most for this product, because they guard the
 two rules the software exists to enforce: **no call without consent**, and **no
 correction that destroys the original**.
+
+---
+
+## 8. UI/UX redesign verification (commit `7d50716`)
+
+The redesign touched presentation only: no API contract, Pydantic model, route,
+database table or business rule changed, and the backend source is byte-identical
+to the previously verified state.
+
+### Build and type gates
+
+```
+$ npm run build        # 16 routes generated, exit 0
+$ npm run typecheck    # tsc --noEmit, exit 0
+$ backend/.venv/bin/python -m pytest -q
+124 passed, 5 warnings in 3.38s
+```
+
+The backend suite is unchanged at **124 passed, 0 failed**, which is the
+regression evidence that the frontend work did not disturb the rules in §7.
+
+### Route matrix (all HTTP 200, `next start` on :3000)
+
+| Route | Status | Bytes |
+|---|---|---|
+| `/` | 200 | 12,967 |
+| `/candidates` | 200 | 14,628 |
+| `/candidates/new` | 200 | 17,994 |
+| `/candidates/7` | 200 | 12,230 |
+| `/candidates/7/edit` | 200 | 12,973 |
+| `/jobs` | 200 | 13,941 |
+| `/jobs/new` | 200 | 15,470 |
+| `/jobs/3` | 200 | 12,200 |
+| `/applications` | 200 | 12,259 |
+| `/applications/5` | 200 | 12,233 |
+| `/calls` (new) | 200 | 16,519 |
+| `/calls/new?applicationId=5` | 200 | 12,712 |
+| `/calls/1` | 200 | 12,274 |
+| `/import` | 200 | 16,454 |
+| `/audit` | 200 | 13,520 |
+
+### Behaviour preserved through the Next.js proxy
+
+| Check | Result |
+|---|---|
+| `GET /api/{health,dashboard,candidates,jobs,applications,audit}` | all 200 |
+| `POST /api/candidates` | 201, new permissions default to `unknown` (never pre-granted) |
+| `PATCH /api/candidates/8` | 200 |
+| `PUT /api/candidates/8/consent` | 200; each of the three permissions stored independently |
+| `DELETE /api/candidates/8` | 200 |
+| `POST /api/calls/start` for an unconsented application | **403 `consent_required`**, two block reasons returned |
+| Call record created by the refused call | **none** (`/api/calls?application_id=3` → `total: 0`) |
+
+The consent gate is therefore still enforced server-side and is not reachable
+from the redesigned UI.
+
+### Typography and asset integrity
+
+- Six self-hosted `woff2` files served from `/_next/static/media/` (all 200);
+  `@font-face` `src` URLs resolve to local paths.
+- **Zero** references to `fonts.googleapis.com` or `fonts.gstatic.com` in the
+  HTML or the shipped CSS.
+- Fallback stacks (`system-ui, -apple-system, Segoe UI, Roboto, Arial`) are
+  declared in the same custom properties, so a blocked or missing font file
+  degrades to a system face rather than to invisible text.
+
+### Accessibility checks (static, against rendered HTML and CSS)
+
+| Check | Result |
+|---|---|
+| `<html lang="en">` on every page | pass |
+| Exactly one `<h1>` per page | pass (5 pages sampled) |
+| Buttons with no accessible name | 0 |
+| `<label for>` pairs on form pages | 8–11 per form |
+| Skip link to main content | present |
+| `aria-current="page"` on active nav item | present |
+| Status conveyed by colour alone | none — every badge carries text plus a per-tone dot shape |
+| Contrast, 13 token pairs | **0 failures**; 4.5:1 minimum, most above 7:1 |
+| Breakpoints shipped | 1180 / 980 / 760 / 700 px, plus `prefers-reduced-motion` and `print` |
+
+### What was *not* verified
+
+**Browser rendering and hydration remain unverified.** No browser engine exists in
+this environment (`chromium`, `chromium-browser`, `google-chrome`, `firefox` all
+absent; `~/.cache/ms-playwright` absent) and installing one fails because the
+Playwright download host is unreachable:
+
+```
+$ npx playwright install chromium
+Error: Failed to download Chrome for Testing ... Download failure, code=1
+```
+
+Everything above is HTTP-response, build-output and static-analysis evidence. No
+screenshot, layout measurement, font-rendering check, hydration warning capture or
+real viewport test was performed, and none is claimed.
