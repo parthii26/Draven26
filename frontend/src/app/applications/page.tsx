@@ -2,7 +2,7 @@
 
 import Link from "next/link";
 import { useSearchParams } from "next/navigation";
-import { useCallback, useEffect, useState } from "react";
+import { Suspense, useCallback, useEffect, useState } from "react";
 
 import { IconPipeline } from "@/components/icons";
 import {
@@ -20,7 +20,7 @@ import { systemApi } from "@/lib/api";
 
 const PAGE_SIZE = 50;
 
-export default function ApplicationsPage() {
+function ApplicationsView() {
   const searchParams = useSearchParams();
   const [items, setItems] = useState<Application[]>([]);
   const [total, setTotal] = useState(0);
@@ -213,5 +213,26 @@ export default function ApplicationsPage() {
         </div>
       </main>
     </>
+  );
+}
+
+/**
+ * `useSearchParams()` requires a Suspense boundary during static prerendering.
+ * The view reads `?status=` from the URL, so it is isolated behind one here and
+ * the whole route can still be statically generated.
+ */
+export default function ApplicationsPage() {
+  return (
+    <Suspense
+      fallback={
+        <main className="content">
+          <div className="card">
+            <LoadingState label="Loading applications…" />
+          </div>
+        </main>
+      }
+    >
+      <ApplicationsView />
+    </Suspense>
   );
 }

@@ -102,7 +102,15 @@ async function request<T>(
   return (text ? JSON.parse(text) : undefined) as T;
 }
 
-function qs(params: Record<string, unknown>): string {
+/**
+ * Build a query string from a params object.
+ *
+ * Typed as `object` rather than `Record<string, unknown>` so interfaces such as
+ * `CandidateListParams` pass without an index signature — interfaces have no
+ * implicit index signature, so the stricter annotation wrongly rejected them.
+ * Entries are only ever read, never written, so this stays type-safe.
+ */
+function qs(params: object): string {
   const search = new URLSearchParams();
   for (const [key, value] of Object.entries(params)) {
     if (value === undefined || value === null || value === "") continue;
@@ -246,7 +254,7 @@ export const jobApi = {
 /* Applications                                                        */
 /* ------------------------------------------------------------------ */
 export const applicationApi = {
-  list: (params: { job_id?: number; candidate_id?: number; status?: string; limit?: number } = {}) =>
+  list: (params: { job_id?: number; candidate_id?: number; status?: string; limit?: number; offset?: number } = {}) =>
     request<Page<Application>>(`/applications${qs(params)}`),
 
   get: (id: number) => request<Application>(`/applications/${id}`),
