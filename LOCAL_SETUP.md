@@ -182,9 +182,9 @@ python -m pytest -v
 The suite uses a temporary database and a temporary storage directory, so it never
 touches your real data. `pytest.ini` sets the options.
 
-> **Status:** 119 tests are written, but the build environment had no dependencies
-> installed and could not execute them. See [TEST_REPORT.md](TEST_REPORT.md) for
-> the exact situation. Run the command above to produce real results on your machine.
+> **Status:** **124 tests, all passing** (verified on Python 3.11.2). Your run on
+> 3.12.10 should produce the same. See [TEST_REPORT.md](TEST_REPORT.md) for exact
+> results and the two defects that only appeared once the suite actually ran.
 
 ---
 

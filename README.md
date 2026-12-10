@@ -208,7 +208,7 @@ Draven26/
 │   │   │                         candidates · jobs · excel · storage · audit ·
 │   │   │                         dashboard
 │   │   └── utils/                2 files — normalisation helpers
-│   └── tests/                    11 modules, 119 tests
+│   └── tests/                    11 modules, 124 tests (all passing)
 └── frontend/
     ├── package.json · tsconfig.json · next.config.mjs · .env.example
     └── src/
@@ -255,10 +255,11 @@ These are deliberate scope decisions for M1, not defects.
 7. **No data-retention automation.** Nothing is auto-deleted or anonymised.
 8. **No batch calling.** One individual call at a time, by design.
 9. **Not hardened.** No rate limiting, no audit tamper-evidence, no backups.
-10. **PostgreSQL is supported by design but untested in M1** — the models are
-    dialect-neutral, but only SQLite has been exercised (and, as
-    [TEST_REPORT.md](TEST_REPORT.md) states plainly, not yet executed at all in
-    the build environment).
+10. **The frontend has never been built.** The backend suite passes (124 tests)
+    and was exercised live over HTTP, but `npm install`, `tsc` and `next build`
+    have not run — there is no lockfile yet. Type errors remain possible.
+11. **PostgreSQL is supported by design but untested** — the models are
+    dialect-neutral, but only SQLite has been exercised.
 
 ---
 

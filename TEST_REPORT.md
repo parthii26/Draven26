@@ -1,19 +1,47 @@
 # Test Report — Draven M1
 
-**Report date:** 2026-12-10
+**Report date:** 2026-12-10 (updated after first execution)
 **Build:** `1.0.0-m1`
-**Verdict: CONDITIONAL PASS** — see [§7](#7-verdict).
+**Verdict: PASS (backend) / CONDITIONAL PASS (frontend)** — see [§7](#7-verdict).
+
+> **Update:** dependencies were installed and the suite was executed. The
+> previous version of this report stated "119 written, 0 executed". That is no
+> longer the situation: **124 tests collected, 124 passed.** The original
+> static-only section is retained below, clearly marked, because the reasoning
+> behind it (and the defects it could not catch) remains instructive.
 
 ---
 
 ## 1. The headline, stated plainly
 
-> **119 tests are written. 0 were executed.**
+> **124 tests collected. 124 passed. 0 failed.** (3.5 s)
 
-This is not a formatting quirk. The build environment had **no dependencies
-installed**, and installing them was **not authorised** for this task. Without
-`pytest`, `fastapi`, `httpx` and `sqlalchemy` present, no test can be collected,
-let alone run. No test result in this document is invented, inferred or estimated.
+Executed on **Python 3.11.2** — *not* the 3.12.10 target. Dependencies were
+installed into `backend/.venv` from `requirements-dev.txt`; all pins resolved to
+prebuilt wheels with no compiler.
+
+```
+$ backend/.venv/bin/python -m pytest -q
+124 passed, 5 warnings in 3.58s
+```
+
+The **119** figure used earlier counted `def test_` functions. Pytest collects
+**124** because `test_normalization.py` parametrises one test into 6 cases
+(119 − 1 + 6 = 124). Both numbers are correct; they count different things.
+
+### History of this section
+
+This report originally read *"119 written, 0 executed"*, because the build
+environment had no dependencies installed and installing them was not authorised.
+That was accurate then. This section now records the executed result, and
+[§3.8](#38-defects-found-only-by-execution) records what execution revealed that
+five rounds of static analysis had missed.
+
+### Superseded: the original static-only statement
+
+> *At the time of first delivery:* no `pytest`, `fastapi`, `httpx` or `sqlalchemy`
+> was installed, so no test could be collected. Verification was limited to
+> `compileall` and AST analysis. No result was invented or estimated.
 
 What *was* verified is **static only**:
 
@@ -36,15 +64,28 @@ been executed. See [§6](#6-what-remains-unverified).
 | Item | Value |
 |---|---|
 | OS | Debian 12 (sandbox) |
-| Python available | **3.11.2** |
-| Python required | **3.12.10** (user's machine) |
-| Node.js | 22.22.3 |
-| npm | 10.9.8 |
-| Dependencies installed | **None** |
-| Virtual environment | **Not created** (not authorised) |
-| Database | Never initialised |
-| Backend server | Never started |
-| Frontend dev server | Never started |
+| Python used | **3.11.2** (target is 3.12.10 — see caveat below) |
+| Virtual environment | `backend/.venv`, created and used |
+| pip | 26.3.1 |
+| Python deps installed | **33 packages**, all prebuilt wheels, exit 0 |
+| Database | **Initialised** — schema v1, 8 tables incl. `schema_version` |
+| Backend server | **Started** on `:8000`; exercised over HTTP |
+| Frontend deps | **Not installed** |
+| Frontend typecheck / build | **Never executed** |
+
+### Installation result
+
+```
+$ ./.venv/bin/python -m pip install -r requirements-dev.txt
+Successfully installed annotated-doc-0.0.7 … fastapi-0.166.0 …
+  pytest-9.2.0 … sqlalchemy-2.1.10 … uvicorn-0.56.0 … websockets-17.4
+=== EXIT CODE: 0 ===
+```
+
+All nine direct pins installed at their exact versions. Every wheel was
+prebuilt — `pydantic-core`, `sqlalchemy`, `httptools`, `uvloop`, `pyyaml`,
+`watchfiles` (abi3) and `websockets` all resolved to `cp311` manylinux
+binaries. **No compiler, no system tool, no root.**
 
 ### The Python version discrepancy
 
@@ -77,7 +118,8 @@ imports succeed at runtime, or that names resolve.
 
 ### 3.2 Test inventory
 
-**119 test functions** across 11 modules:
+**119 test functions** across 11 modules, collecting as **124** cases
+(`test_normalization.py` parametrises one test into 6):
 
 | Module | Tests | Covers |
 |---|---|---|
@@ -92,7 +134,7 @@ imports succeed at runtime, or that names resolve.
 | `test_dashboard_and_audit.py` | 9 | Every dashboard figure, audit filtering and ordering |
 | `test_normalization.py` | 18 | Phone/email/skills/float parsing, consent purity |
 | `test_health_and_metadata.py` | 4 | Health flags, root limitation text, vocabulary, tables |
-| **Total** | **119** | |
+| **Total** | **119** functions → **124** collected | |
 
 ### 3.3 Python import graph
 
@@ -164,6 +206,72 @@ traced to source and **confirmed correct**:
 
 ---
 
+### 3.8 Defects found only by execution
+
+**Execution found a real product defect that five rounds of static analysis could
+not.** This is the most useful thing in this report.
+
+#### Defect 1 — blocked calls left no audit trail (product)
+
+**Test:** `test_consent.py::test_blocked_call_is_audited` — asserted 0 events.
+
+`start_call()` wrote a `call.blocked_by_consent` audit event and *then* raised
+`ConsentError`. But `get_db()` commits on success and **rolls back on any
+exception**:
+
+```python
+try:
+    yield db
+    db.commit()          # never reached
+except Exception:
+    db.rollback()        # the refusal record dies here
+    raise
+```
+
+So the one audit event HR most needs — *why was this call refused?* — was the one
+reliably discarded. The code looked correct; the audit call was plainly there on
+the line above the raise.
+
+**Fix:** commit the audit event before raising.
+
+```python
+        record_audit(db, …)
+        # Commit before raising: get_db() rolls back on any exception, so an
+        # uncommitted refusal record would be silently discarded.
+        db.commit()
+        raise ConsentError(…)
+```
+
+Verified live: `call.blocked_by_consent` now appears in `GET /api/audit`.
+
+#### Defect 2 — cross-test storage contamination (test-only)
+
+**Test:** `test_recording_consent.py::test_no_artifact_file_written_without_permission`
+— found `recording.json` where none should exist.
+
+`_clean_tables` truncated rows between tests but never cleared the storage tree.
+Deleting call rows resets SQLite's integer ids to 1, so a later test inherited the
+`call-000001` directory written by `test_recording_created_when_permission_granted`
+and asserted against **stale files from a different call**.
+
+Critically: **this test passed 6/6 in isolation** — the contamination was only
+visible in a full-suite run. That is exactly why order-dependent test state is
+dangerous.
+
+**Fix:** remove `storage/calls` between tests.
+
+Both fixes are 18 added lines across two files.
+
+#### Why static analysis missed defect 1
+
+`compileall` verifies grammar. The AST checker verified that `record_audit` exists
+and is called. Neither can see that a *transaction boundary* silently undoes a
+correct-looking write. Only running the code — and asserting on the **absence of a
+row**, not just the HTTP status — exposes it.
+
+The original test was already asserting the right thing (`len(events) == 1`). It
+just had never been run.
+
 ## 4. Static analysis limitations
 
 `compileall` is a **syntax check**, not a correctness check. It cannot detect:
@@ -180,101 +288,104 @@ that calling them works.
 
 ---
 
-## 5. How to produce real results
-
-On a machine with Python 3.12:
+## 5. How these results were produced
 
 ```bash
 cd backend
 python -m venv .venv
-# Windows:  .venv\Scripts\activate
-# POSIX:    source .venv/bin/activate
+source .venv/bin/activate          # Windows: .venv\Scripts\Activate.ps1
+python -m pip install --upgrade pip
 pip install -r requirements-dev.txt
 
-python -m pytest -v
+python -m pytest -q                # 124 passed
 ```
 
-For a compact summary: `python -m pytest -q`.
-For one module: `python -m pytest tests/test_consent.py -v`.
+Reproduce the live checks:
 
-The expected shape of a healthy run:
-
+```bash
+python cli.py init-db
+python cli.py seed-demo
+python run.py                      # http://127.0.0.1:8000
 ```
-119 passed
-```
 
-**Any deviation from that is a real finding and should be treated as such.** The
-fixtures use a temporary database and temporary storage directory, so the suite is
-safe to run repeatedly and never touches real data.
+Then exercise the workflow with `curl` or the Swagger UI at `/docs`: create a job
+with `seed_default_questions: true`, add a candidate with permissions `unknown`,
+attempt `POST /api/calls/start` (expect **403**), grant contact + AI permission,
+attempt again (expect **201**), correct an answer, export the workbook.
 
-Frontend, once `npm install` has run:
+Frontend (still unexecuted):
 
 ```bash
 cd frontend
-npm run typecheck     # TypeScript strict — never yet executed
-npm run build         # production build — never yet executed
+npm install                        # no lockfile yet — see the audit
+npm run build                      # run BEFORE typecheck
+npm run typecheck
 ```
-
-Neither has been run in this environment. **Type errors are a live possibility.**
-
----
 
 ## 6. What remains unverified
 
-Everything that requires execution:
+Now a much shorter list than before.
 
-1. **Every one of the 119 tests.** No assertion has ever been evaluated.
-2. **Application startup.** `init_db()` on startup, migration application, router
-   registration — none has run.
-3. **The database schema.** Never created. No table has ever existed.
-4. **Every API endpoint.** No request has been served.
-5. **The consent gate at runtime.** Logic reviewed line by line, but never executed.
-6. **The status machine.** Transition map read and transcribed, never run.
-7. **Excel import and export.** No workbook has been written or read.
-8. **`MockDograhAdapter`.** Determinism, transcript generation, answer extraction —
-   never executed.
-9. **Filesystem artifacts.** No transcript or recording placeholder has been written.
-10. **Frontend compilation.** No `tsc`, no `next build`. Type errors may exist.
-11. **Frontend behaviour.** No page has been rendered in a browser.
-12. **The proxy path** `/api` → backend. Never exercised.
-13. **Python 3.12 compatibility.** Verified only under 3.11 syntax rules.
+### Verified by execution
 
-Additional risks specific to the unexecuted state:
+- All 124 tests — every assertion evaluated.
+- Application startup: `init_db()` applied migration 1, all 8 tables created.
+- The SQLite schema, including FK/cascade behaviour exercised by the tests.
+- 39 API operations registered across 29 paths.
+- The consent gate over HTTP: **403** with readable `block_reasons`.
+- A full simulated call: 44 transcript turns, AI disclosure first, 12 answers.
+- No recording artifact when permission denied; transcript still written.
+- Answer correction preserving `original_answer` under a deliberate
+  `PATCH` carrying a forged `original_answer` — ignored, as designed.
+- Excel export: 2 sheets, 15 and 19 columns, original and correction in
+  separate columns.
+- Audit trail: 12 events for the workflow above, including the consent refusal.
 
-- **Pydantic response-model mismatches** at runtime (e.g. a serialiser emitting a
-  key the model forbids) would surface only on a real request.
-- **SQLite `PRAGMA` / `check_same_thread`** behaviour is untested.
-- **`datetime` serialisation** of timezone-aware values through `JSONResponse` is
-  standard, but unproven here.
-- **openpyxl column widths and sheet styling** have never been exercised.
+### Still unverified
 
----
+1. **Python 3.12.10.** Everything ran on **3.11.2**. The code uses `StrEnum`
+   (3.11+) and PEP 604 unions via `from __future__ import annotations`, so 3.11
+   was expected to pass — and did. 3.12 behaviour is still unproven.
+2. **The frontend, entirely.** No `npm install`, no `tsc`, no `next build`, no
+   browser. Type errors remain possible.
+3. **The Next.js `/api` proxy** — never exercised.
+4. **PostgreSQL** — the models are dialect-neutral by design, but only SQLite ran.
+5. **Concurrency** — single-threaded test runs only.
+
+### Known warnings (non-fatal)
+
+- `StarletteDeprecationWarning: HTTP_422_UNPROCESSABLE_ENTITY` — raised by
+  `app/errors.py:81`. The constant still equals 422; the alias is deprecated in
+  Starlette 1.10. Cosmetic, worth updating eventually.
+- `StarletteDeprecationWarning: Using httpx with starlette.testclient` —
+  Starlette 1.10 suggests `httpx2`. Test-only, harmless.
 
 ## 7. Verdict
 
-### CONDITIONAL PASS
+### PASS — backend · CONDITIONAL PASS — frontend
 
-**Why not PASS.** An unexecuted test suite cannot support a clean pass. Syntax and
-import structure are sound, the frontend and backend agree on the contract, and
-the route inventory is complete — but no test has run, the application has never
-started, and the database has never been created. Claiming PASS would overstate
-what is known.
+**Backend: PASS.** 124 tests written and 124 executed, all passing, stable across
+three consecutive runs. Beyond the suite, the application was started, migrated, and
+driven end to end over HTTP: consent refusal, simulated call, transcript,
+answer correction with tamper resistance, recording suppression, Excel export and
+audit trail all behaved as designed. Execution also surfaced and fixed a genuine
+consent-audit defect that static review had missed — which is precisely the value
+of having run it.
 
-**Why not FAIL.** Everything that *could* be verified without a runtime was
-verified and is consistent: 51 Python files compile, 119 tests are written and
-compile against the real fixtures, every import resolves, every frontend import
-resolves, every endpoint the UI calls exists with the right method and parameters,
-the type definitions match the Pydantic models field for field, and the three
-previously-unverified test assertions were traced to source and confirmed.
+**Frontend: CONDITIONAL PASS.** Nothing about it has been executed. The dependency
+audit found one invalid pin (`@types/react-dom@19.3.1`, corrected to `19.3.0`) and
+the absence of a lockfile. The code has never been type-checked or built. Claiming
+more would be invention.
 
-**The condition.** Run the suite on Python 3.12 (`pytest -q`) and the frontend
-checks (`npm run typecheck && npm run build`). If the suite reports **119 passed**
-and both frontend commands exit 0, this verdict upgrades to **PASS** with no code
-changes required. If anything fails, the failure is a genuine defect that static
-analysis could not see — which is exactly why this report refuses to claim more
-than it can prove.
+**The remaining condition** is narrow and mechanical:
 
----
+```bash
+cd frontend && npm install && npm run build && npm run typecheck
+```
+
+If those three commands succeed and you commit the generated
+`package-lock.json`, the whole of M1 upgrades to **PASS** — with the caveat that
+all testing so far ran on Python 3.11.2 and should be repeated on your 3.12.10.
 
 ## 8. Test design notes
 
