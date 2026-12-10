@@ -210,7 +210,8 @@ Draven26/
 │   │   └── utils/                2 files — normalisation helpers
 │   └── tests/                    11 modules, 124 tests (all passing)
 └── frontend/
-    ├── package.json · tsconfig.json · next.config.mjs · .env.example
+    ├── package.json · package-lock.json · tsconfig.json
+    ├── next.config.mjs · .env.example
     └── src/
         ├── app/                  16 files — 14 pages + layout + not-found, + globals.css
         ├── components/           icons, ui primitives, app shell, candidate form
@@ -255,9 +256,11 @@ These are deliberate scope decisions for M1, not defects.
 7. **No data-retention automation.** Nothing is auto-deleted or anonymised.
 8. **No batch calling.** One individual call at a time, by design.
 9. **Not hardened.** No rate limiting, no audit tamper-evidence, no backups.
-10. **The frontend has never been built.** The backend suite passes (124 tests)
-    and was exercised live over HTTP, but `npm install`, `tsc` and `next build`
-    have not run — there is no lockfile yet. Type errors remain possible.
+10. **The frontend is built and type-clean, but browser behaviour is unproven.**
+    `npm run build` and `npm run typecheck` both pass, all 14 routes return HTTP
+    200, and the `/api` proxy was exercised with GET/POST/PATCH/PUT/DELETE. No
+    browser was available during verification, so client-side hydration and the
+    rendered result of client-fetched data have **not** been visually confirmed.
 11. **PostgreSQL is supported by design but untested** — the models are
     dialect-neutral, but only SQLite has been exercised.
 

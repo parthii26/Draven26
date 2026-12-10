@@ -346,11 +346,29 @@ Now a much shorter list than before.
 1. **Python 3.12.10.** Everything ran on **3.11.2**. The code uses `StrEnum`
    (3.11+) and PEP 604 unions via `from __future__ import annotations`, so 3.11
    was expected to pass — and did. 3.12 behaviour is still unproven.
-2. **The frontend, entirely.** No `npm install`, no `tsc`, no `next build`, no
-   browser. Type errors remain possible.
-3. **The Next.js `/api` proxy** — never exercised.
-4. **PostgreSQL** — the models are dialect-neutral by design, but only SQLite ran.
-5. **Concurrency** — single-threaded test runs only.
+2. **Browser rendering and hydration.** The frontend builds and every route
+   serves, but no browser was available, so client-side data rendering has never
+   been observed. Pages that fetch in `useEffect` (`/candidates`, `/jobs`,
+   `/audit`, `/calls/[id]`) are verified only down to the API response.
+3. **PostgreSQL** — the models are dialect-neutral by design, but only SQLite ran.
+4. **Concurrency** — single-threaded test runs only.
+
+### Frontend verification performed
+
+```
+npm install       32 packages, 0 vulnerabilities
+npm run build     ✓ Compiled successfully — 14 routes
+npm run typecheck Finished, 0 errors
+npm run start     ready in 142ms
+```
+
+Route matrix (all HTTP 200): `/` · `/candidates` · `/candidates/new` ·
+`/candidates/7` · `/candidates/7/edit` · `/jobs` · `/jobs/new` · `/jobs/3` ·
+`/applications` · `/applications/5` · `/calls/new` · `/calls/1` · `/import` ·
+`/audit`.
+
+Proxy matrix through port 3000: `GET /api/health|dashboard|candidates` → 200;
+`POST /api/candidates` → 201; `PATCH`, `PUT …/consent`, `DELETE` → 200.
 
 ### Known warnings (non-fatal)
 
@@ -362,7 +380,7 @@ Now a much shorter list than before.
 
 ## 7. Verdict
 
-### PASS — backend · CONDITIONAL PASS — frontend
+### PASS — backend · PASS (with one unverified area) — frontend
 
 **Backend: PASS.** 124 tests written and 124 executed, all passing, stable across
 three consecutive runs. Beyond the suite, the application was started, migrated, and
@@ -372,20 +390,30 @@ audit trail all behaved as designed. Execution also surfaced and fixed a genuine
 consent-audit defect that static review had missed — which is precisely the value
 of having run it.
 
-**Frontend: CONDITIONAL PASS.** Nothing about it has been executed. The dependency
-audit found one invalid pin (`@types/react-dom@19.3.1`, corrected to `19.3.0`) and
-the absence of a lockfile. The code has never been type-checked or built. Claiming
-more would be invention.
+**Frontend: PASS, with one area unverified.**
 
-**The remaining condition** is narrow and mechanical:
-
-```bash
-cd frontend && npm install && npm run build && npm run typecheck
+```
+npm install    → 32 packages, 0 vulnerabilities, no warnings
+npm run build  → exit 0, 14 routes (11 static, 3 dynamic)
+npm run typecheck → exit 0, zero errors
+npm run start  → all 14 routes HTTP 200
 ```
 
-If those three commands succeed and you commit the generated
-`package-lock.json`, the whole of M1 upgrades to **PASS** — with the caveat that
-all testing so far ran on Python 3.11.2 and should be repeated on your 3.12.10.
+Three genuine defects had to be fixed to get there — a `qs()` type that rejected
+interfaces, a missing `offset` on `applicationApi.list`, and a missing Suspense
+boundary that aborted prerendering of `/applications`. All are recorded in the
+commit message; none weakened type safety.
+
+The `/api` proxy was exercised with GET, POST, PATCH, PUT and DELETE — a real
+candidate was created, updated, consented and deleted through port 3000.
+
+**Unverified:** browser hydration. No browser exists in the sandbox, so data that
+pages fetch client-side (`/candidates`, `/jobs`, `/audit`) is proven at the API and
+proxy layer but has never been seen rendered. Open the app once in a browser to
+close this.
+
+**Also still true:** every test so far ran on Python **3.11.2**, not the 3.12.10
+target. Re-run `pytest` on your machine.
 
 ## 8. Test design notes
 
