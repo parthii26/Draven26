@@ -1,6 +1,7 @@
 "use client";
 
 import Link from "next/link";
+import { usePathname } from "next/navigation";
 import { useCallback, useEffect, useState } from "react";
 
 import { IconBriefcase, IconSearch } from "@/components/icons";
@@ -9,6 +10,7 @@ import {
   EmptyState,
   ErrorState,
   LoadingState,
+  PageBar,
   PageHead,
   Pagination,
 } from "@/components/ui";
@@ -26,6 +28,7 @@ const JOB_STATUS_TONES: Record<string, string> = {
 const PAGE_SIZE = 25;
 
 export default function JobsPage() {
+  const pathname = usePathname();
   const [items, setItems] = useState<Job[]>([]);
   const [total, setTotal] = useState(0);
   const [offset, setOffset] = useState(0);
@@ -59,16 +62,11 @@ export default function JobsPage() {
 
   return (
     <>
-      <div className="topbar">
-        <div>
-          <div className="topbar-title">Job vacancies</div>
-          <div className="topbar-sub">{total} vacancies</div>
-        </div>
-      </div>
+      <PageBar pathname={pathname} subtitle={`${total} vacancies`} />
 
       <main className="content">
         <PageHead
-          title="Job vacancies"
+          title="Jobs"
           subtitle="Each vacancy has its own configurable screening questions."
           actions={
             <Link href="/jobs/new" className="btn btn-primary">
@@ -155,7 +153,7 @@ export default function JobsPage() {
           ) : (
             <>
               <div className="table-wrap">
-                <table className="data">
+                <table className="data table-cards">
                   <thead>
                     <tr>
                       <th>Job title</th>
@@ -173,31 +171,31 @@ export default function JobsPage() {
                   <tbody>
                     {items.map((job) => (
                       <tr key={job.id}>
-                        <td>
+                        <td data-label="Job title">
                           <Link href={`/jobs/${job.id}`} className="row-link">
                             <div className="cell-primary">{job.title}</div>
                             <div className="cell-sub">#{job.id}</div>
                           </Link>
                         </td>
-                        <td className="muted text-sm">{job.department ?? "—"}</td>
-                        <td className="muted text-sm">{job.location ?? "—"}</td>
-                        <td className="muted text-sm">
+                        <td className="muted text-sm" data-label="Department">{job.department ?? "—"}</td>
+                        <td className="muted text-sm" data-label="Location">{job.location ?? "—"}</td>
+                        <td className="muted text-sm" data-label="Type">
                           {job.employment_type.replace(/_/g, " ")}
                         </td>
-                        <td className="numeric text-sm">
+                        <td className="numeric text-sm" data-label="Experience">
                           {job.required_experience_years ?? "—"}
                         </td>
-                        <td className="numeric text-sm">
+                        <td className="numeric text-sm" data-label="Questions">
                           {job.active_question_count}/{job.question_count}
                         </td>
-                        <td className="numeric text-sm">{job.application_count}</td>
-                        <td>
+                        <td className="numeric text-sm" data-label="Applicants">{job.application_count}</td>
+                        <td data-label="Status">
                           <Badge tone={JOB_STATUS_TONES[job.status] ?? "badge-neutral"}>
                             {job.status.replace(/_/g, " ")}
                           </Badge>
                         </td>
-                        <td className="muted nowrap text-sm">{formatDate(job.created_at)}</td>
-                        <td>
+                        <td className="muted nowrap text-sm" data-label="Created">{formatDate(job.created_at)}</td>
+                        <td data-label="">
                           <Link href={`/jobs/${job.id}`} className="btn btn-sm btn-ghost">
                             Open
                           </Link>

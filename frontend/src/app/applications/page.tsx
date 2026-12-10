@@ -1,7 +1,7 @@
 "use client";
 
 import Link from "next/link";
-import { useSearchParams } from "next/navigation";
+import { usePathname, useSearchParams } from "next/navigation";
 import { Suspense, useCallback, useEffect, useState } from "react";
 
 import { IconPipeline } from "@/components/icons";
@@ -10,6 +10,7 @@ import {
   EmptyState,
   ErrorState,
   LoadingState,
+  PageBar,
   PageHead,
   Pagination,
 } from "@/components/ui";
@@ -21,6 +22,7 @@ import { systemApi } from "@/lib/api";
 const PAGE_SIZE = 50;
 
 function ApplicationsView() {
+  const pathname = usePathname();
   const searchParams = useSearchParams();
   const [items, setItems] = useState<Application[]>([]);
   const [total, setTotal] = useState(0);
@@ -61,16 +63,11 @@ function ApplicationsView() {
 
   return (
     <>
-      <div className="topbar">
-        <div>
-          <div className="topbar-title">Applications</div>
-          <div className="topbar-sub">{total} tracked</div>
-        </div>
-      </div>
+      <PageBar pathname={pathname} subtitle={`${total} tracked`} />
 
       <main className="content">
         <PageHead
-          title="Application tracking"
+          title="Applications"
           subtitle="Every candidate–vacancy link and its recruitment status."
         />
 
@@ -149,7 +146,7 @@ function ApplicationsView() {
           ) : (
             <>
               <div className="table-wrap">
-                <table className="data">
+                <table className="data table-cards">
                   <thead>
                     <tr>
                       <th>Candidate</th>
@@ -165,7 +162,7 @@ function ApplicationsView() {
                   <tbody>
                     {items.map((application) => (
                       <tr key={application.id}>
-                        <td>
+                        <td data-label="Candidate">
                           <Link
                             href={`/candidates/${application.candidate_id}`}
                             className="cell-primary row-link"
@@ -174,27 +171,27 @@ function ApplicationsView() {
                           </Link>
                           <div className="cell-sub">{application.candidate_phone}</div>
                         </td>
-                        <td className="muted text-sm">{application.job_title}</td>
-                        <td>
+                        <td className="muted text-sm" data-label="Job">{application.job_title}</td>
+                        <td data-label="Status">
                           <Badge tone={statusTone(application.recruitment_status)}>
                             {titleCase(application.recruitment_status)}
                           </Badge>
                         </td>
-                        <td className="muted text-sm">
+                        <td className="muted text-sm" data-label="Review state">
                           {titleCase(application.screening_review_state)}
                         </td>
-                        <td className="numeric text-sm">{application.call_count}</td>
-                        <td className="muted text-sm">
+                        <td className="numeric text-sm" data-label="Calls">{application.call_count}</td>
+                        <td className="muted text-sm" data-label="Last call">
                           {application.last_call_status ? (
                             titleCase(application.last_call_status)
                           ) : (
                             <span className="muted">No calls</span>
                           )}
                         </td>
-                        <td className="muted nowrap text-sm">
+                        <td className="muted nowrap text-sm" data-label="Updated">
                           {formatDate(application.updated_at)}
                         </td>
-                        <td>
+                        <td data-label="">
                           <Link
                             href={`/applications/${application.id}`}
                             className="btn btn-sm btn-ghost"

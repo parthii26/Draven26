@@ -9,18 +9,18 @@
  */
 
 import Link from "next/link";
-import { useParams, useRouter } from "next/navigation";
+import { useParams, usePathname, useRouter } from "next/navigation";
 import { useCallback, useEffect, useState } from "react";
 
 import { IconCheck, IconDownload } from "@/components/icons";
 import {
   Alert,
-  BackLink,
   Badge,
   ConfidenceMeter,
   EmptyState,
   ErrorState,
   LoadingState,
+  PageBar,
   SimulatedBanner,
 } from "@/components/ui";
 import { ApiError, callApi, systemApi } from "@/lib/api";
@@ -49,6 +49,7 @@ const REVIEW_TONES: Record<string, string> = {
 export default function CallReviewPage() {
   const params = useParams();
   const router = useRouter();
+  const pathname = usePathname();
   const id = Number(params.id);
 
   const [call, setCall] = useState<CallDetail | null>(null);
@@ -162,9 +163,7 @@ export default function CallReviewPage() {
   if (loading) {
     return (
       <>
-        <div className="topbar">
-          <div className="topbar-title">Call review</div>
-        </div>
+        <PageBar pathname={pathname} />
         <main className="content">
           <div className="card">
             <LoadingState label="Loading call…" rows={6} />
@@ -177,9 +176,7 @@ export default function CallReviewPage() {
   if (error || !call) {
     return (
       <>
-        <div className="topbar">
-          <div className="topbar-title">Call review</div>
-        </div>
+        <PageBar pathname={pathname} />
         <main className="content">
           <div className="card">
             <ErrorState message={error ?? "Call not found."} onRetry={load} />
@@ -194,28 +191,24 @@ export default function CallReviewPage() {
 
   return (
     <>
-      <div className="topbar">
-        <div>
-          <div className="topbar-title">
-            Call #{call.id} — {call.candidate_name}
-          </div>
-          <div className="topbar-sub">
-            {call.job_title} · {formatDateTime(call.created_at)}
-          </div>
-        </div>
-        <div className="topbar-actions">
-          <Link href={`/applications/${call.application_id}`} className="btn btn-sm">
+      <PageBar
+        pathname={pathname}
+        detailLabel={`Call #${call.id} — ${call.candidate_name}`}
+        subtitle={`${call.job_title} · ${formatDateTime(call.created_at)}`}
+        actions={
+          <Link
+            href={`/applications/${call.application_id}`}
+            className="btn btn-sm"
+          >
             Application
           </Link>
-        </div>
-      </div>
+        }
+      />
 
       <main className="content">
-        <BackLink href={`/applications/${call.application_id}`}>Back to application</BackLink>
-
         <SimulatedBanner />
 
-        <div style={{ height: "1rem" }} />
+        <div className="spacer-md" />
 
         {message ? (
           <div className="mb-2">

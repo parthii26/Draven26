@@ -139,3 +139,25 @@ export const IconFile = ({ size = 17, className }: IconProps) => (
     <path d="M14 3.5V8h4.5" />
   </svg>
 );
+
+export const IconPanelLeft = ({ size = 17, className }: IconProps) => (
+  <svg {...base(size, className)}>
+    <rect x="3" y="4" width="18" height="16" rx="2" />
+    <path d="M9 4v16" />
+  </svg>
+);
+
+export const IconArrowRight = ({ size = 17, className }: IconProps) => (
+  <svg {...base(size, className)}>
+    <path d="M5 12h14" />
+    <path d="m13 6 6 6-6 6" />
+  </svg>
+);
+
+export const IconInfo = ({ size = 17, className }: IconProps) => (
+  <svg {...base(size, className)}>
+    <circle cx="12" cy="12" r="8.5" />
+    <path d="M12 11v5" />
+    <circle cx="12" cy="8" r="0.9" fill="currentColor" stroke="none" />
+  </svg>
+);

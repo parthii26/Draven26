@@ -1,27 +1,27 @@
 "use client";
 
 import Link from "next/link";
+import { usePathname } from "next/navigation";
 
 import { CandidateForm } from "@/components/candidate-form";
-import { BackLink, PageHead } from "@/components/ui";
+import { PageBar, PageHead } from "@/components/ui";
 
 export default function NewCandidatePage() {
+  const pathname = usePathname();
+
   return (
     <>
-      <div className="topbar">
-        <div>
-          <div className="topbar-title">Add candidate</div>
-          <div className="topbar-sub">Manual entry</div>
-        </div>
-        <div className="topbar-actions">
+      <PageBar
+        pathname={pathname}
+        detailLabel="New candidate"
+        actions={
           <Link href="/import" className="btn btn-sm">
             Import from Excel instead
           </Link>
-        </div>
-      </div>
+        }
+      />
 
-      <main className="content" style={{ maxWidth: "880px" }}>
-        <BackLink href="/candidates">Back to candidates</BackLink>
+      <main className="content medium">
         <PageHead
           title="Add a candidate"
           subtitle="Record the candidate and their explicit permissions before any screening."

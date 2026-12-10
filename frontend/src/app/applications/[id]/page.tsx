@@ -3,17 +3,17 @@
 /** Application detail: status machine, notes, call history and call console link. */
 
 import Link from "next/link";
-import { useParams, useRouter } from "next/navigation";
+import { useParams, usePathname, useRouter } from "next/navigation";
 import { useCallback, useEffect, useState } from "react";
 
 import { IconPhone } from "@/components/icons";
 import {
   Alert,
-  BackLink,
   Badge,
   EmptyState,
   ErrorState,
   LoadingState,
+  PageBar,
   SimulatedBanner,
 } from "@/components/ui";
 import { ApiError, applicationApi, callApi, candidateApi, systemApi } from "@/lib/api";
@@ -27,6 +27,7 @@ import type {
 
 export default function ApplicationDetailPage() {
   const params = useParams();
+  const pathname = usePathname();
   const router = useRouter();
   const id = Number(params.id);
 
@@ -115,9 +116,7 @@ export default function ApplicationDetailPage() {
   if (loading) {
     return (
       <>
-        <div className="topbar">
-          <div className="topbar-title">Application</div>
-        </div>
+        <PageBar pathname={pathname} />
         <main className="content">
           <div className="card">
             <LoadingState label="Loading application…" rows={5} />
@@ -130,9 +129,7 @@ export default function ApplicationDetailPage() {
   if (error || !application) {
     return (
       <>
-        <div className="topbar">
-          <div className="topbar-title">Application</div>
-        </div>
+        <PageBar pathname={pathname} />
         <main className="content">
           <div className="card">
             <ErrorState message={error ?? "Application not found."} onRetry={load} />
@@ -144,26 +141,15 @@ export default function ApplicationDetailPage() {
 
   return (
     <>
-      <div className="topbar">
-        <div>
-          <div className="topbar-title">
-            {application.candidate_name} → {application.job_title}
-          </div>
-          <div className="topbar-sub">
-            Application #{application.id} · {application.call_count} call
-            {application.call_count === 1 ? "" : "s"}
-          </div>
-        </div>
-        <div className="topbar-actions">
-          <Link href="/applications" className="btn btn-sm">
-            All applications
-          </Link>
-        </div>
-      </div>
+      <PageBar
+        pathname={pathname}
+        detailLabel={`${application.candidate_name} → ${application.job_title}`}
+        subtitle={`Application #${application.id} · ${application.call_count} call${
+          application.call_count === 1 ? "" : "s"
+        }`}
+      />
 
       <main className="content">
-        <BackLink href="/applications">Back to applications</BackLink>
-
         {message ? (
           <div className="mb-2">
             <Alert tone="success">{message}</Alert>
@@ -203,7 +189,7 @@ export default function ApplicationDetailPage() {
                 />
               ) : (
                 <div className="table-wrap">
-                  <table className="data">
+                  <table className="data table-cards">
                     <thead>
                       <tr>
                         <th>Call</th>
@@ -219,28 +205,28 @@ export default function ApplicationDetailPage() {
                     <tbody>
                       {calls.map((call) => (
                         <tr key={call.id}>
-                          <td className="mono text-sm">#{call.id}</td>
-                          <td>
+                          <td className="mono text-sm" data-label="Call">#{call.id}</td>
+                          <td data-label="Status">
                             <Badge
                               tone={call.call_status === "completed" ? "badge-green" : "badge-amber"}
                             >
                               {titleCase(call.call_status)}
                             </Badge>
                           </td>
-                          <td className="muted text-sm">
+                          <td className="muted text-sm" data-label="Outcome">
                             {call.call_outcome ? titleCase(call.call_outcome) : "—"}
                           </td>
-                          <td className="numeric text-sm">
+                          <td className="numeric text-sm" data-label="Duration">
                             {formatDuration(call.duration_seconds)}
                           </td>
-                          <td className="muted text-sm">{titleCase(call.recording_status)}</td>
-                          <td className="muted text-sm">
+                          <td className="muted text-sm" data-label="Recording">{titleCase(call.recording_status)}</td>
+                          <td className="muted text-sm" data-label="Review">
                             {titleCase(call.screening_review_state)}
                           </td>
-                          <td className="muted nowrap text-sm">
+                          <td className="muted nowrap text-sm" data-label="When">
                             {formatDateTime(call.created_at)}
                           </td>
-                          <td>
+                          <td data-label="">
                             <Link href={`/calls/${call.id}`} className="btn btn-sm btn-ghost">
                               Review
                             </Link>

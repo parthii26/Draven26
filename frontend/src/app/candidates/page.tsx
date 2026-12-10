@@ -3,6 +3,7 @@
 /** Candidate list with search, consent filters and export. */
 
 import Link from "next/link";
+import { usePathname } from "next/navigation";
 import { useCallback, useEffect, useState } from "react";
 
 import { IconDownload, IconSearch, IconUpload, IconUsers } from "@/components/icons";
@@ -11,6 +12,7 @@ import {
   EmptyState,
   ErrorState,
   LoadingState,
+  PageBar,
   PageHead,
   Pagination,
 } from "@/components/ui";
@@ -21,6 +23,7 @@ import type { CandidateListItem } from "@/lib/types";
 const PAGE_SIZE = 25;
 
 export default function CandidatesPage() {
+  const pathname = usePathname();
   const [items, setItems] = useState<CandidateListItem[]>([]);
   const [total, setTotal] = useState(0);
   const [offset, setOffset] = useState(0);
@@ -60,17 +63,15 @@ export default function CandidatesPage() {
 
   return (
     <>
-      <div className="topbar">
-        <div>
-          <div className="topbar-title">Candidates</div>
-          <div className="topbar-sub">{total} in the database</div>
-        </div>
-        <div className="topbar-actions">
+      <PageBar
+        pathname={pathname}
+        subtitle={`${total} in the database`}
+        actions={
           <a href={candidateApi.exportUrl} className="btn btn-sm" download>
             <IconDownload size={15} /> Export
           </a>
-        </div>
-      </div>
+        }
+      />
 
       <main className="content">
         <PageHead
@@ -182,7 +183,7 @@ export default function CandidatesPage() {
           ) : (
             <>
               <div className="table-wrap">
-                <table className="data">
+                <table className="data table-cards">
                   <thead>
                     <tr>
                       <th>Candidate</th>
@@ -199,7 +200,7 @@ export default function CandidatesPage() {
                   <tbody>
                     {items.map((candidate) => (
                       <tr key={candidate.id}>
-                        <td>
+                        <td data-label="Candidate">
                           <Link href={`/candidates/${candidate.id}`} className="row-link">
                             <div className="cell-primary">{candidate.full_name}</div>
                             <div className="cell-sub">
@@ -215,27 +216,27 @@ export default function CandidatesPage() {
                             </div>
                           </Link>
                         </td>
-                        <td>
+                        <td data-label="Contact">
                           <div className="text-sm">{candidate.phone_number}</div>
                           <div className="cell-sub">{candidate.email ?? "No email"}</div>
                         </td>
-                        <td className="muted text-sm">{candidate.current_location ?? "—"}</td>
-                        <td className="numeric text-sm">
+                        <td className="muted text-sm" data-label="Location">{candidate.current_location ?? "—"}</td>
+                        <td className="numeric text-sm" data-label="Experience">
                           {formatYears(candidate.total_experience_years)}
                         </td>
-                        <td>
+                        <td data-label="Contact permission">
                           <Badge tone={permissionTone(candidate.contact_permission)}>
                             {permissionLabel(candidate.contact_permission)}
                           </Badge>
                         </td>
-                        <td>
+                        <td data-label="Recording">
                           <Badge tone={permissionTone(candidate.recording_permission)}>
                             {permissionLabel(candidate.recording_permission)}
                           </Badge>
                         </td>
-                        <td className="numeric text-sm">{candidate.application_count}</td>
-                        <td className="muted nowrap text-sm">{formatDate(candidate.created_at)}</td>
-                        <td>
+                        <td className="numeric text-sm" data-label="Applications">{candidate.application_count}</td>
+                        <td className="muted nowrap text-sm" data-label="Added">{formatDate(candidate.created_at)}</td>
+                        <td data-label="">
                           <Link
                             href={`/candidates/${candidate.id}`}
                             className="btn btn-sm btn-ghost"

@@ -1,17 +1,19 @@
 "use client";
 
 import Link from "next/link";
-import { useParams, useRouter } from "next/navigation";
+import { useParams, usePathname, useRouter } from "next/navigation";
 import { useCallback, useEffect, useState } from "react";
 
 import { IconPhone, IconPlus, IconShield } from "@/components/icons";
+import { useToasts } from "@/components/toast";
 import {
   Alert,
-  BackLink,
   Badge,
   EmptyState,
   ErrorState,
   LoadingState,
+  Modal,
+  PageBar,
   SimulatedBanner,
 } from "@/components/ui";
 import { ApiError, applicationApi, candidateApi, jobApi } from "@/lib/api";
@@ -23,6 +25,7 @@ import {
   permissionTone,
   statusTone,
 } from "@/lib/format";
+import { ToastRegion } from "@/components/ui";
 import type { CandidateDetail, Job, PermissionStatus } from "@/lib/types";
 
 const PERMISSIONS: {
@@ -49,6 +52,7 @@ const PERMISSIONS: {
 
 export default function CandidateDetailPage() {
   const params = useParams();
+  const pathname = usePathname();
   const router = useRouter();
   const id = Number(params.id);
 
@@ -61,9 +65,12 @@ export default function CandidateDetailPage() {
   const [linking, setLinking] = useState(false);
   const [linkError, setLinkError] = useState<string | null>(null);
   const [actionMessage, setActionMessage] = useState<string | null>(null);
+  const { toasts, push: pushToast, dismiss: dismissToast } = useToasts();
 
   const [dncReason, setDncReason] = useState("");
   const [showDncForm, setShowDncForm] = useState(false);
+  const [confirmClearDnc, setConfirmClearDnc] = useState(false);
+  const [savingPermission, setSavingPermission] = useState<string | null>(null);
 
   const load = useCallback(() => {
     setLoading(true);
@@ -86,6 +93,7 @@ export default function CandidateDetailPage() {
     value: PermissionStatus,
   ) {
     setActionMessage(null);
+    setSavingPermission(key);
     try {
       const updated = await candidateApi.updateConsent(id, { [key]: value });
       setCandidate((previous) =>
@@ -97,6 +105,8 @@ export default function CandidateDetailPage() {
       setActionMessage(
         err instanceof ApiError ? err.message : "Failed to update the permission.",
       );
+    } finally {
+      setSavingPermission(null);
     }
   }
 
@@ -108,11 +118,16 @@ export default function CandidateDetailPage() {
         previous ? { ...previous, ...updated, applications: previous.applications } : previous,
       );
       setShowDncForm(false);
+      setConfirmClearDnc(false);
       setDncReason("");
       setActionMessage(
         next
           ? "Do Not Contact set. The backend now refuses every call for this candidate."
           : "Do Not Contact cleared.",
+      );
+      pushToast(
+        next ? "Do Not Contact set." : "Do Not Contact cleared.",
+        next ? "info" : "success",
       );
       router.refresh();
     } catch (err) {
@@ -139,9 +154,7 @@ export default function CandidateDetailPage() {
   if (loading) {
     return (
       <>
-        <div className="topbar">
-          <div className="topbar-title">Candidate</div>
-        </div>
+        <PageBar pathname={pathname} />
         <main className="content">
           <div className="card">
             <LoadingState label="Loading candidate…" rows={5} />
@@ -154,9 +167,7 @@ export default function CandidateDetailPage() {
   if (error || !candidate) {
     return (
       <>
-        <div className="topbar">
-          <div className="topbar-title">Candidate</div>
-        </div>
+        <PageBar pathname={pathname} />
         <main className="content">
           <div className="card">
             <ErrorState message={error ?? "Candidate not found."} onRetry={load} />
@@ -171,24 +182,20 @@ export default function CandidateDetailPage() {
 
   return (
     <>
-      <div className="topbar">
-        <div>
-          <div className="topbar-title">{candidate.full_name}</div>
-          <div className="topbar-sub">
-            Candidate #{candidate.id} · {candidate.call_count} call
-            {candidate.call_count === 1 ? "" : "s"}
-          </div>
-        </div>
-        <div className="topbar-actions">
+      <PageBar
+        pathname={pathname}
+        detailLabel={candidate.full_name}
+        subtitle={`Candidate #${candidate.id} · ${candidate.call_count} call${
+          candidate.call_count === 1 ? "" : "s"
+        }`}
+        actions={
           <Link href={`/candidates/${candidate.id}/edit`} className="btn btn-sm">
-            Edit
+            Edit candidate
           </Link>
-        </div>
-      </div>
+        }
+      />
 
       <main className="content">
-        <BackLink href="/candidates">Back to candidates</BackLink>
-
         {actionMessage ? (
           <div className="mb-2">
             <Alert tone="success">{actionMessage}</Alert>
@@ -225,7 +232,7 @@ export default function CandidateDetailPage() {
                 />
               ) : (
                 <div className="table-wrap">
-                  <table className="data">
+                  <table className="data table-cards">
                     <thead>
                       <tr>
                         <th>Job</th>
@@ -238,20 +245,20 @@ export default function CandidateDetailPage() {
                     <tbody>
                       {candidate.applications.map((application) => (
                         <tr key={application.id}>
-                          <td>
+                          <td data-label="Job">
                             <div className="cell-primary">{application.job_title ?? "—"}</div>
                             <div className="cell-sub">Application #{application.id}</div>
                           </td>
-                          <td>
+                          <td data-label="Status">
                             <Badge tone={statusTone(application.recruitment_status)}>
                               {application.recruitment_status.replace(/_/g, " ")}
                             </Badge>
                           </td>
-                          <td className="muted text-sm">
+                          <td className="muted text-sm" data-label="Review">
                             {application.screening_review_state.replace(/_/g, " ")}
                           </td>
-                          <td className="numeric text-sm">{application.call_count}</td>
-                          <td>
+                          <td className="numeric text-sm" data-label="Calls">{application.call_count}</td>
+                          <td data-label="">
                             <Link
                               href={`/applications/${application.id}`}
                               className="btn btn-sm btn-ghost"
@@ -358,30 +365,39 @@ export default function CandidateDetailPage() {
                 </h2>
               </div>
               <div className="card-body">
-                <div className="stack-sm">
+                <p className="hint" style={{ marginTop: 0, marginBottom: "0.9rem" }}>
+                  Each permission is recorded separately and takes effect
+                  immediately. Nothing is inferred from the others — granted
+                  contact permission never implies permission to record.
+                </p>
+                <div className="consent-list">
                   {PERMISSIONS.map((permission) => {
                     const value = candidate[permission.key];
+                    const selectId = `permission-${permission.key}`;
                     return (
-                      <div key={permission.key}>
-                        <div className="row-between" style={{ marginBottom: "0.25rem" }}>
-                          <span className="label">{permission.label}</span>
-                          <Badge tone={permissionTone(value)}>{permissionLabel(value)}</Badge>
+                      <div className="consent-item" key={permission.key}>
+                        <div className="consent-item-head">
+                          <label className="label" htmlFor={selectId}>
+                            {permission.label}
+                          </label>
+                          <Badge tone={permissionTone(value)} dot>
+                            {permissionLabel(value)}
+                          </Badge>
                         </div>
                         <select
+                          id={selectId}
                           className="select"
                           value={value}
+                          disabled={savingPermission === permission.key}
                           onChange={(event) =>
                             changePermission(permission.key, event.target.value as PermissionStatus)
                           }
-                          aria-label={permission.label}
                         >
                           <option value="unknown">Not recorded</option>
-                          <option value="granted">Granted</option>
+                          <option value="granted">Granted — explicit</option>
                           <option value="denied">Denied</option>
                         </select>
-                        <div className="hint" style={{ marginTop: "0.2rem" }}>
-                          {permission.note}
-                        </div>
+                        <div className="hint">{permission.note}</div>
                       </div>
                     );
                   })}
@@ -446,9 +462,8 @@ export default function CandidateDetailPage() {
                     </Alert>
                     <button
                       type="button"
-                      className="btn mt-2"
-                      onClick={() => toggleDnc(false)}
-                      style={{ width: "100%" }}
+                      className="btn btn-block mt-2"
+                      onClick={() => setConfirmClearDnc(true)}
                     >
                       Clear Do Not Contact
                     </button>
@@ -492,9 +507,8 @@ export default function CandidateDetailPage() {
                     </p>
                     <button
                       type="button"
-                      className="btn btn-danger"
+                      className="btn btn-danger btn-block"
                       onClick={() => setShowDncForm(true)}
-                      style={{ width: "100%" }}
                     >
                       Mark Do Not Contact
                     </button>
@@ -534,6 +548,72 @@ export default function CandidateDetailPage() {
           </div>
         </div>
       </main>
+
+      <Modal
+        open={showDncForm}
+        title="Mark this candidate Do Not Contact?"
+        tone="danger"
+        onClose={() => setShowDncForm(false)}
+        footer={
+          <>
+            <button type="button" className="btn" onClick={() => setShowDncForm(false)}>
+              Cancel
+            </button>
+            <button
+              type="button"
+              className="btn btn-danger"
+              onClick={() => toggleDnc(true)}
+            >
+              Confirm Do Not Contact
+            </button>
+          </>
+        }
+      >
+        <p>
+          Every screening call for this candidate is refused by the backend from
+          now on, whatever other permissions are recorded.
+        </p>
+        <div className="field mt-2">
+          <label className="label" htmlFor="dnc-reason">
+            Reason (optional)
+          </label>
+          <textarea
+            id="dnc-reason"
+            className="textarea"
+            value={dncReason}
+            onChange={(event) => setDncReason(event.target.value)}
+            placeholder="Why is this candidate opting out?"
+          />
+          <span className="hint">Stored on the record and written to the audit log.</span>
+        </div>
+      </Modal>
+
+      <Modal
+        open={confirmClearDnc}
+        title="Clear Do Not Contact?"
+        onClose={() => setConfirmClearDnc(false)}
+        footer={
+          <>
+            <button
+              type="button"
+              className="btn"
+              onClick={() => setConfirmClearDnc(false)}
+            >
+              Keep it set
+            </button>
+            <button type="button" className="btn btn-primary" onClick={() => toggleDnc(false)}>
+              Clear Do Not Contact
+            </button>
+          </>
+        }
+      >
+        <p>
+          The candidate becomes callable again as soon as the required permissions
+          are granted. This change is recorded in the audit log.
+        </p>
+      </Modal>
+
+      <ToastRegion toasts={toasts} onDismiss={dismissToast} />
     </>
   );
 }

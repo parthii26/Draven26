@@ -2,6 +2,7 @@
 
 /** Append-only audit history. */
 
+import { usePathname } from "next/navigation";
 import { useCallback, useEffect, useState } from "react";
 
 import { IconHistory } from "@/components/icons";
@@ -10,6 +11,7 @@ import {
   EmptyState,
   ErrorState,
   LoadingState,
+  PageBar,
   PageHead,
   Pagination,
 } from "@/components/ui";
@@ -45,6 +47,7 @@ function renderChange(summary: Record<string, unknown>): string {
 }
 
 export default function AuditPage() {
+  const pathname = usePathname();
   const [items, setItems] = useState<AuditEvent[]>([]);
   const [total, setTotal] = useState(0);
   const [offset, setOffset] = useState(0);
@@ -75,16 +78,11 @@ export default function AuditPage() {
 
   return (
     <>
-      <div className="topbar">
-        <div>
-          <div className="topbar-title">Audit history</div>
-          <div className="topbar-sub">{total} events recorded</div>
-        </div>
-      </div>
+      <PageBar pathname={pathname} subtitle={`${total} events recorded`} />
 
       <main className="content">
         <PageHead
-          title="Audit history"
+          title="Audit & consent"
           subtitle="Append-only record of every material change, newest first."
         />
 
@@ -139,7 +137,7 @@ export default function AuditPage() {
           ) : (
             <>
               <div className="table-wrap">
-                <table className="data">
+                <table className="data table-cards">
                   <thead>
                     <tr>
                       <th>When</th>
@@ -152,10 +150,10 @@ export default function AuditPage() {
                   <tbody>
                     {items.map((event) => (
                       <tr key={event.id}>
-                        <td className="muted nowrap text-sm">
+                        <td className="muted nowrap text-sm" data-label="When">
                           {formatDateTime(event.timestamp)}
                         </td>
-                        <td>
+                        <td data-label="Entity">
                           <Badge tone={ENTITY_TONES[event.entity_type] ?? "badge-neutral"}>
                             {event.entity_type.replace(/_/g, " ")}
                           </Badge>
@@ -163,11 +161,11 @@ export default function AuditPage() {
                             {event.entity_label ?? `#${event.entity_id}`}
                           </div>
                         </td>
-                        <td className="mono text-sm">{event.action}</td>
-                        <td className="text-sm muted" style={{ maxWidth: "460px" }}>
+                        <td className="mono text-sm" data-label="Action">{event.action}</td>
+                        <td className="text-sm muted" style={{ maxWidth: "460px" }} data-label="Change">
                           {renderChange(event.change_summary)}
                         </td>
-                        <td className="text-sm muted">{event.actor}</td>
+                        <td className="text-sm muted" data-label="Actor">{event.actor}</td>
                       </tr>
                     ))}
                   </tbody>

@@ -11,16 +11,16 @@
  */
 
 import Link from "next/link";
-import { useRouter, useSearchParams } from "next/navigation";
+import { usePathname, useRouter, useSearchParams } from "next/navigation";
 import { Suspense, useCallback, useEffect, useState } from "react";
 
 import { IconAlert, IconPhone, IconShield } from "@/components/icons";
 import {
   Alert,
-  BackLink,
   Badge,
   ErrorState,
   LoadingState,
+  PageBar,
   PageHead,
   SimulatedBanner,
 } from "@/components/ui";
@@ -32,6 +32,7 @@ const STAGES = ["review", "consent", "disclosure", "calling"] as const;
 type Stage = (typeof STAGES)[number];
 
 function CallConsole() {
+  const pathname = usePathname();
   const router = useRouter();
   const searchParams = useSearchParams();
   const applicationId = Number(searchParams.get("applicationId"));
@@ -106,9 +107,7 @@ function CallConsole() {
   if (loading) {
     return (
       <>
-        <div className="topbar">
-          <div className="topbar-title">Call console</div>
-        </div>
+        <PageBar pathname={pathname} />
         <main className="content">
           <div className="card">
             <LoadingState label="Preparing the call console…" rows={5} />
@@ -121,9 +120,7 @@ function CallConsole() {
   if (error || !application || !candidate || !job) {
     return (
       <>
-        <div className="topbar">
-          <div className="topbar-title">Call console</div>
-        </div>
+        <PageBar pathname={pathname} />
         <main className="content">
           <div className="card">
             <ErrorState message={error ?? "Could not load the call console."} onRetry={load} />
@@ -138,22 +135,18 @@ function CallConsole() {
 
   return (
     <>
-      <div className="topbar">
-        <div>
-          <div className="topbar-title">Call console</div>
-          <div className="topbar-sub">
-            {candidate.full_name} · {job.title}
-          </div>
-        </div>
-        <div className="topbar-actions">
+      <PageBar
+        pathname={pathname}
+        detailLabel="New simulated call"
+        subtitle={`${candidate.full_name} · ${job.title}`}
+        actions={
           <Link href={`/applications/${applicationId}`} className="btn btn-sm">
             Back to application
           </Link>
-        </div>
-      </div>
+        }
+      />
 
       <main className="content">
-        <BackLink href={`/applications/${applicationId}`}>Back to application</BackLink>
         <PageHead
           title="Simulated screening call"
           subtitle="Review the questions, confirm permissions, then deliver the AI disclosure."
@@ -163,19 +156,26 @@ function CallConsole() {
           <SimulatedBanner />
         </div>
 
-        <div className="tabs">
+        <ol className="stepper" aria-label="Call stages">
           {["Review questions", "Verify permissions", "AI disclosure", "Call in progress"].map(
-            (label, index) => (
-              <span
-                key={label}
-                className={`tab${index === stageIndex ? " active" : ""}`}
-                style={{ cursor: "default", opacity: index <= stageIndex ? 1 : 0.45 }}
-              >
-                {index + 1}. {label}
-              </span>
-            ),
+            (label, index) => {
+              const state =
+                index === stageIndex ? "current" : index < stageIndex ? "done" : "todo";
+              return (
+                <li
+                  key={label}
+                  className={`step step-${state}`}
+                  aria-current={state === "current" ? "step" : undefined}
+                >
+                  <span className="step-num" aria-hidden>
+                    {state === "done" ? "✓" : index + 1}
+                  </span>
+                  <span className="step-label">{label}</span>
+                </li>
+              );
+            },
           )}
-        </div>
+        </ol>
 
         {callError ? (
           <div className="mb-2">
@@ -220,7 +220,7 @@ function CallConsole() {
                 ) : (
                   <>
                     <div className="table-wrap">
-                      <table className="data">
+                      <table className="data table-cards">
                         <thead>
                           <tr>
                             <th className="numeric" style={{ width: "46px" }}>
@@ -234,12 +234,12 @@ function CallConsole() {
                         <tbody>
                           {activeQuestions.map((question) => (
                             <tr key={question.id}>
-                              <td className="numeric muted text-sm">{question.display_order}</td>
-                              <td>{question.question_text}</td>
-                              <td>
+                              <td className="numeric muted text-sm" data-label="#">{question.display_order}</td>
+                              <td data-label="Question">{question.question_text}</td>
+                              <td data-label="Field key">
                                 <span className="mono muted">{question.field_key}</span>
                               </td>
-                              <td>
+                              <td data-label="Required">
                                 <Badge
                                   tone={question.is_required ? "badge-blue" : "badge-neutral"}
                                 >
@@ -377,19 +377,17 @@ function CallConsole() {
                     </div>
                   ) : null}
 
-                  <div className="card-foot" style={{ margin: "1rem -1.15rem -1.15rem" }}>
-                    <div className="row" style={{ justifyContent: "flex-end" }}>
-                      <button type="button" className="btn" onClick={() => setStage("review")}>
-                        Back
-                      </button>
-                      <button
-                        type="button"
-                        className="btn btn-primary"
-                        onClick={() => setStage("disclosure")}
-                      >
-                        Continue to AI disclosure
-                      </button>
-                    </div>
+                  <div className="consent-actions">
+                    <button type="button" className="btn" onClick={() => setStage("review")}>
+                      Back
+                    </button>
+                    <button
+                      type="button"
+                      className="btn btn-primary"
+                      onClick={() => setStage("disclosure")}
+                    >
+                      Continue to AI disclosure
+                    </button>
                   </div>
                 </div>
               </>
@@ -438,27 +436,29 @@ function CallConsole() {
                     </span>
                   </label>
 
-                  <div className="card-foot" style={{ margin: "1rem -1.15rem -1.15rem" }}>
-                    <div className="row" style={{ justifyContent: "flex-end" }}>
-                      <button
-                        type="button"
-                        className="btn"
-                        onClick={() => setStage("consent")}
-                        disabled={starting}
-                      >
-                        Back
-                      </button>
-                      <button
-                        type="button"
-                        className="btn btn-success btn-lg"
-                        onClick={startCall}
-                        disabled={!acknowledged || starting}
-                      >
-                        {starting ? <span className="spinner" /> : <IconPhone size={16} />}
-                        Start simulated call
-                      </button>
-                    </div>
+                  <div className="consent-actions">
+                    <button
+                      type="button"
+                      className="btn"
+                      onClick={() => setStage("consent")}
+                      disabled={starting}
+                    >
+                      Back
+                    </button>
+                    <button
+                      type="button"
+                      className="btn btn-success btn-lg"
+                      onClick={startCall}
+                      disabled={!acknowledged || starting}
+                    >
+                      {starting ? <span className="spinner" /> : <IconPhone size={16} />}
+                      Start simulated call
+                    </button>
                   </div>
+                  <p className="hint" style={{ marginBottom: 0 }}>
+                    Starts the local mock engine only. No telephone call is placed
+                    and no audio is captured.
+                  </p>
                 </div>
               </>
             ) : (

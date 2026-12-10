@@ -1,13 +1,14 @@
 "use client";
 
 import Link from "next/link";
-import { useRouter } from "next/navigation";
+import { usePathname, useRouter } from "next/navigation";
 import { useState } from "react";
 
-import { Alert, BackLink, FieldError, PageHead } from "@/components/ui";
+import { Alert, FieldError, PageBar, PageHead } from "@/components/ui";
 import { ApiError, jobApi } from "@/lib/api";
 
 export default function NewJobPage() {
+  const pathname = usePathname();
   const router = useRouter();
   const [form, setForm] = useState({
     title: "",
@@ -67,15 +68,9 @@ export default function NewJobPage() {
 
   return (
     <>
-      <div className="topbar">
-        <div>
-          <div className="topbar-title">Create job</div>
-          <div className="topbar-sub">New vacancy</div>
-        </div>
-      </div>
+      <PageBar pathname={pathname} detailLabel="New job" />
 
-      <main className="content" style={{ maxWidth: "820px" }}>
-        <BackLink href="/jobs">Back to jobs</BackLink>
+      <main className="content medium">
         <PageHead
           title="Create a job vacancy"
           subtitle="Screening questions are configured per vacancy and can be edited afterwards."

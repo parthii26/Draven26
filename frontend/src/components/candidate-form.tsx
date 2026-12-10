@@ -15,6 +15,13 @@ const PERMISSION_OPTIONS: { value: PermissionStatus; label: string }[] = [
   { value: "denied", label: "Denied" },
 ];
 
+/** Human wording for the current select state, shown next to each control. */
+const FORMATION_LABEL: Record<PermissionStatus, string> = {
+  unknown: "Not recorded",
+  granted: "Granted",
+  denied: "Denied",
+};
+
 interface FormState {
   full_name: string;
   phone_number: string;
@@ -313,11 +320,16 @@ export function CandidateForm({ candidate }: { candidate?: Candidate }) {
             it — “not recorded” is never treated as consent by the backend.
           </Alert>
 
-          <div className="form-grid mt-2">
-            <div className="field">
-              <label className="label" htmlFor="contact_permission">
-                Permission to contact
-              </label>
+          <div className="permission-grid mt-2">
+            <div className="permission-panel">
+              <div className="permission-head">
+                <label className="label" htmlFor="contact_permission">
+                  Permission to contact
+                </label>
+                <span className={`permission-state state-${form.contact_permission}`}>
+                  {FORMATION_LABEL[form.contact_permission]}
+                </span>
+              </div>
               <select
                 id="contact_permission"
                 className="select"
@@ -332,13 +344,21 @@ export function CandidateForm({ candidate }: { candidate?: Candidate }) {
                   </option>
                 ))}
               </select>
-              <span className="hint">Required before any screening call can start.</span>
+              <span className="hint">
+                Required before any screening call can start. Without it the backend
+                refuses the call.
+              </span>
             </div>
 
-            <div className="field">
-              <label className="label" htmlFor="ai_processing_permission">
-                Permission for AI processing
-              </label>
+            <div className="permission-panel">
+              <div className="permission-head">
+                <label className="label" htmlFor="ai_processing_permission">
+                  Permission for AI processing
+                </label>
+                <span className={`permission-state state-${form.ai_processing_permission}`}>
+                  {FORMATION_LABEL[form.ai_processing_permission]}
+                </span>
+              </div>
               <select
                 id="ai_processing_permission"
                 className="select"
@@ -353,13 +373,21 @@ export function CandidateForm({ candidate }: { candidate?: Candidate }) {
                   </option>
                 ))}
               </select>
-              <span className="hint">Covers AI analysis of the candidate's answers.</span>
+              <span className="hint">
+                Covers AI analysis of the candidate&apos;s answers. Independently
+                recorded — never implied by contact permission.
+              </span>
             </div>
 
-            <div className="field">
-              <label className="label" htmlFor="recording_permission">
-                Permission to record
-              </label>
+            <div className="permission-panel">
+              <div className="permission-head">
+                <label className="label" htmlFor="recording_permission">
+                  Permission to record
+                </label>
+                <span className={`permission-state state-${form.recording_permission}`}>
+                  {FORMATION_LABEL[form.recording_permission]}
+                </span>
+              </div>
               <select
                 id="recording_permission"
                 className="select"
@@ -380,10 +408,12 @@ export function CandidateForm({ candidate }: { candidate?: Candidate }) {
               </span>
             </div>
 
-            <div className="field">
-              <label className="label" htmlFor="permission_notes">
-                Permission notes
-              </label>
+            <div className="permission-panel">
+              <div className="permission-head">
+                <label className="label" htmlFor="permission_notes">
+                  Permission notes
+                </label>
+              </div>
               <input
                 id="permission_notes"
                 className="input"
@@ -391,6 +421,7 @@ export function CandidateForm({ candidate }: { candidate?: Candidate }) {
                 onChange={(event) => set("permission_notes", event.target.value)}
                 placeholder="How and when permission was obtained"
               />
+              <span className="hint">Stored with the consent record and audit trail.</span>
             </div>
           </div>
 
@@ -430,7 +461,7 @@ export function CandidateForm({ candidate }: { candidate?: Candidate }) {
         </div>
       </div>
 
-      <div className="row" style={{ justifyContent: "flex-end" }}>
+      <div className="form-actions">
         <button type="button" className="btn" onClick={() => router.back()} disabled={saving}>
           Cancel
         </button>

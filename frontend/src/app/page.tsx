@@ -3,6 +3,7 @@
 /** Dashboard overview. Every figure comes from the backend aggregate endpoint. */
 
 import Link from "next/link";
+import { usePathname } from "next/navigation";
 import { useCallback, useEffect, useState } from "react";
 
 import { IconUsers } from "@/components/icons";
@@ -12,6 +13,7 @@ import {
   EmptyState,
   ErrorState,
   LoadingState,
+  PageBar,
   PageHead,
   SimulatedBanner,
 } from "@/components/ui";
@@ -20,6 +22,7 @@ import { formatDateTime, formatDuration, statusTone, titleCase } from "@/lib/for
 import type { DashboardData } from "@/lib/types";
 
 export default function DashboardPage() {
+  const pathname = usePathname();
   const [data, setData] = useState<DashboardData | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
@@ -40,22 +43,19 @@ export default function DashboardPage() {
 
   return (
     <>
-      <div className="topbar">
-        <div>
-          <div className="topbar-title">Dashboard</div>
-          <div className="topbar-sub">Recruitment overview</div>
-        </div>
-        <div className="topbar-actions">
+      <PageBar
+        pathname={pathname}
+        actions={
           <button type="button" className="btn btn-sm" onClick={load} disabled={loading}>
             Refresh
           </button>
-        </div>
-      </div>
+        }
+      />
 
       <main className="content">
         <PageHead
-          title="Recruitment overview"
-          subtitle="Live figures calculated from the Draven database."
+          title="Dashboard"
+          subtitle="Live figures calculated straight from the Draven database — no sample or placeholder numbers."
           actions={
             <>
               <Link href="/candidates/new" className="btn btn-primary">
@@ -70,7 +70,7 @@ export default function DashboardPage() {
 
         <SimulatedBanner />
 
-        <div style={{ height: "1.25rem" }} />
+        <div className="spacer-lg" />
 
         {loading && !data ? (
           <div className="card">
@@ -82,12 +82,15 @@ export default function DashboardPage() {
           </div>
         ) : data ? (
           <>
+            {/* The five headline metrics, all read straight from /api/dashboard. */}
             <div className="stat-grid">
               <Link href="/candidates" className="stat-link">
                 <div className="stat">
                   <div className="stat-label">Total candidates</div>
                   <div className="stat-value">{data.total_candidates}</div>
-                  <div className="stat-hint">{data.total_applications} applications</div>
+                  <div className="stat-hint">
+                    {data.do_not_contact_count} do-not-contact
+                  </div>
                 </div>
               </Link>
 
@@ -95,52 +98,79 @@ export default function DashboardPage() {
                 <div className="stat tone-teal">
                   <div className="stat-label">Active jobs</div>
                   <div className="stat-value">{data.active_jobs}</div>
-                  <div className="stat-hint">{data.total_jobs} total vacancies</div>
+                  <div className="stat-hint">of {data.total_jobs} vacancies</div>
                 </div>
               </Link>
 
-              <div className="stat tone-purple">
-                <div className="stat-label">Calls completed</div>
-                <div className="stat-value">{data.calls_completed}</div>
-                <div className="stat-hint">Simulated only · {data.total_calls} total</div>
-              </div>
+              <Link href="/applications" className="stat-link">
+                <div className="stat tone-purple">
+                  <div className="stat-label">Applications</div>
+                  <div className="stat-value">{data.total_applications}</div>
+                  <div className="stat-hint">
+                    {data.screening_completed} screened
+                  </div>
+                </div>
+              </Link>
 
-              <div className="stat tone-green">
-                <div className="stat-label">Screening completed</div>
-                <div className="stat-value">{data.screening_completed}</div>
-                <div className="stat-hint">Candidates screened</div>
-              </div>
+              <Link href="/calls" className="stat-link">
+                <div className="stat tone-green">
+                  <div className="stat-label">Calls completed</div>
+                  <div className="stat-value">{data.calls_completed}</div>
+                  <div className="stat-hint">
+                    simulated · {data.total_calls} started
+                  </div>
+                </div>
+              </Link>
 
               <Link href="/applications?status=hr_review_pending" className="stat-link">
                 <div className="stat tone-amber">
                   <div className="stat-label">HR reviews pending</div>
                   <div className="stat-value">{data.hr_reviews_pending}</div>
-                  <div className="stat-hint">Awaiting your review</div>
-                </div>
-              </Link>
-
-              <Link href="/applications" className="stat-link">
-                <div className="stat">
-                  <div className="stat-label">Needs follow-up</div>
-                  <div className="stat-value">{data.needs_follow_up}</div>
-                  <div className="stat-hint">New, scheduled, or unanswered</div>
+                  <div className="stat-hint">awaiting a decision</div>
                 </div>
               </Link>
             </div>
 
-            {(data.blocked_by_consent > 0 || data.do_not_contact_count > 0) && (
-              <div className="mb-2">
-                <Alert tone="warning" title="Candidates who cannot be called">
-                  <div>
-                    <strong>{data.blocked_by_consent}</strong> have no contact
-                    permission recorded or have declined, and{" "}
-                    <strong>{data.do_not_contact_count}</strong> are marked Do Not
-                    Contact. Both groups are blocked by the backend before any call
-                    can start.
-                  </div>
-                </Alert>
+            <section className="card mb-2">
+              <div className="card-head">
+                <h2>Needs attention</h2>
+                <Link href="/applications" className="btn btn-sm btn-ghost">
+                  Review applications →
+                </Link>
               </div>
-            )}
+              <div className="card-body">
+                <div className="summary-grid">
+                  <div className="summary-tile">
+                    <div className="n">{data.needs_follow_up}</div>
+                    <div className="l">Follow-up owed</div>
+                  </div>
+                  <div className="summary-tile">
+                    <div className="n">{data.blocked_by_consent}</div>
+                    <div className="l">Blocked by consent</div>
+                  </div>
+                  <div className="summary-tile">
+                    <div className="n">{data.do_not_contact_count}</div>
+                    <div className="l">Do not contact</div>
+                  </div>
+                  <div className="summary-tile">
+                    <div className="n">{data.hr_reviews_pending}</div>
+                    <div className="l">HR reviews pending</div>
+                  </div>
+                </div>
+                {data.blocked_by_consent > 0 || data.do_not_contact_count > 0 ? (
+                  <div className="mt-2">
+                    <Alert tone="warning" title="Some candidates cannot be called">
+                      <strong>{data.blocked_by_consent}</strong> have no contact
+                      permission recorded or have declined it, and{" "}
+                      <strong>{data.do_not_contact_count}</strong> are marked Do Not
+                      Contact. The backend refuses any call for both groups before
+                      dialling; fix permissions on the candidate record instead of
+                      working around it.
+                    </Alert>
+                  </div>
+                ) : null}
+              </div>
+            </section>
 
             <div className="stack">
               <section className="card">
@@ -203,7 +233,7 @@ export default function DashboardPage() {
                   />
                 ) : (
                   <div className="table-wrap">
-                    <table className="data">
+                    <table className="data table-cards">
                       <thead>
                         <tr>
                           <th>Candidate</th>
@@ -219,11 +249,11 @@ export default function DashboardPage() {
                       <tbody>
                         {data.recent_calls.map((call) => (
                           <tr key={call.call_id}>
-                            <td>
+                            <td data-label="Candidate">
                               <div className="cell-primary">{call.candidate_name ?? "—"}</div>
                             </td>
-                            <td className="muted">{call.job_title ?? "—"}</td>
-                            <td>
+                            <td className="muted" data-label="Job">{call.job_title ?? "—"}</td>
+                            <td data-label="Status">
                               <Badge
                                 tone={
                                   call.call_status === "completed"
@@ -234,11 +264,11 @@ export default function DashboardPage() {
                                 {titleCase(call.call_status)}
                               </Badge>
                             </td>
-                            <td className="muted">
+                            <td className="muted" data-label="Outcome">
                               {call.call_outcome ? titleCase(call.call_outcome) : "—"}
                             </td>
-                            <td className="numeric">{formatDuration(call.duration_seconds)}</td>
-                            <td>
+                            <td className="numeric" data-label="Duration">{formatDuration(call.duration_seconds)}</td>
+                            <td data-label="Recording">
                               <Badge
                                 tone={
                                   call.recording_status === "available"
@@ -249,10 +279,10 @@ export default function DashboardPage() {
                                 {titleCase(call.recording_status)}
                               </Badge>
                             </td>
-                            <td className="muted nowrap text-sm">
+                            <td className="muted nowrap text-sm" data-label="When">
                               {formatDateTime(call.created_at)}
                             </td>
-                            <td>
+                            <td data-label="">
                               <Link href={`/calls/${call.call_id}`} className="btn btn-sm btn-ghost">
                                 Review
                               </Link>

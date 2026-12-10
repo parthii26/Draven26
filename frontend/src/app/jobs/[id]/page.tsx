@@ -3,18 +3,21 @@
 /** Job detail with the screening-question configurator and job editing. */
 
 import Link from "next/link";
-import { useParams, useRouter } from "next/navigation";
+import { useParams, usePathname, useRouter } from "next/navigation";
 import { useCallback, useEffect, useState } from "react";
 
 import { IconCheck, IconPlus, IconX } from "@/components/icons";
+import { useToasts } from "@/components/toast";
 import {
   Alert,
-  BackLink,
   Badge,
   EmptyState,
   ErrorState,
   FieldError,
   LoadingState,
+  Modal,
+  PageBar,
+  ToastRegion,
 } from "@/components/ui";
 import { ApiError, applicationApi, jobApi } from "@/lib/api";
 import { formatDate, statusTone } from "@/lib/format";
@@ -29,6 +32,11 @@ const JOB_STATUS_TONES: Record<string, string> = {
 
 export default function JobDetailPage() {
   const params = useParams();
+  const pathname = usePathname();
+  const { toasts, push: pushToast, dismiss: dismissToast } = useToasts();
+  const [pendingQuestion, setPendingQuestion] = useState<ScreeningQuestion | null>(null);
+  const [confirmDeleteJob, setConfirmDeleteJob] = useState(false);
+  const [busy, setBusy] = useState(false);
   const router = useRouter();
   const id = Number(params.id);
 
@@ -114,14 +122,18 @@ export default function JobDetailPage() {
     }
   }
 
-  async function removeQuestion(question: ScreeningQuestion) {
-    if (!window.confirm(`Delete the question "${question.question_text}"?`)) return;
+  async function confirmRemoveQuestion() {
+    if (!pendingQuestion) return;
+    setBusy(true);
     try {
-      await jobApi.deleteQuestion(id, question.id);
+      await jobApi.deleteQuestion(id, pendingQuestion.id);
       setMessage("Question deleted.");
+      setPendingQuestion(null);
       load();
     } catch (err) {
       setQuestionError(err instanceof ApiError ? err.message : "Failed to delete the question.");
+    } finally {
+      setBusy(false);
     }
   }
 
@@ -154,22 +166,24 @@ export default function JobDetailPage() {
 
   async function deleteJob() {
     if (!job) return;
-    if (!window.confirm(`Delete "${job.title}"? This cannot be undone.`)) return;
+    setBusy(true);
     try {
       await jobApi.remove(id);
+      pushToast("Job deleted.", "success");
       router.push("/jobs");
       router.refresh();
     } catch (err) {
+      setConfirmDeleteJob(false);
       setError(err instanceof ApiError ? err.message : "Failed to delete the job.");
+    } finally {
+      setBusy(false);
     }
   }
 
   if (loading) {
     return (
       <>
-        <div className="topbar">
-          <div className="topbar-title">Job</div>
-        </div>
+        <PageBar pathname={pathname} />
         <main className="content">
           <div className="card">
             <LoadingState label="Loading job…" rows={5} />
@@ -182,9 +196,7 @@ export default function JobDetailPage() {
   if (error || !job) {
     return (
       <>
-        <div className="topbar">
-          <div className="topbar-title">Job</div>
-        </div>
+        <PageBar pathname={pathname} />
         <main className="content">
           <div className="card">
             <ErrorState message={error ?? "Job not found."} onRetry={load} />
@@ -196,23 +208,13 @@ export default function JobDetailPage() {
 
   return (
     <>
-      <div className="topbar">
-        <div>
-          <div className="topbar-title">{job.title}</div>
-          <div className="topbar-sub">
-            {job.department ?? "No department"} · {job.location ?? "No location"}
-          </div>
-        </div>
-        <div className="topbar-actions">
-          <Link href="/jobs" className="btn btn-sm">
-            All jobs
-          </Link>
-        </div>
-      </div>
+      <PageBar
+        pathname={pathname}
+        detailLabel={job.title}
+        subtitle={`${job.department ?? "No department"} · ${job.location ?? "No location"}`}
+      />
 
       <main className="content">
-        <BackLink href="/jobs">Back to jobs</BackLink>
-
         {message ? (
           <div className="mb-2">
             <Alert tone="success">{message}</Alert>
@@ -323,7 +325,7 @@ export default function JobDetailPage() {
                 />
               ) : (
                 <div className="table-wrap">
-                  <table className="data">
+                  <table className="data table-cards">
                     <thead>
                       <tr>
                         <th style={{ width: "46px" }} className="numeric">
@@ -340,8 +342,8 @@ export default function JobDetailPage() {
                     <tbody>
                       {job.screening_questions.map((question, index) => (
                         <tr key={question.id} style={{ opacity: question.is_active ? 1 : 0.55 }}>
-                          <td className="numeric muted text-sm">{question.display_order}</td>
-                          <td>
+                          <td className="numeric muted text-sm" data-label="#">{question.display_order}</td>
+                          <td data-label="Question">
                             {editingId === question.id ? (
                               <div className="row" style={{ gap: "0.4rem" }}>
                                 <input
@@ -374,10 +376,10 @@ export default function JobDetailPage() {
                               </>
                             )}
                           </td>
-                          <td>
+                          <td data-label="Field key">
                             <span className="mono muted">{question.field_key}</span>
                           </td>
-                          <td>
+                          <td data-label="Required">
                             <button
                               type="button"
                               className="btn btn-sm btn-ghost"
@@ -391,7 +393,7 @@ export default function JobDetailPage() {
                               )}
                             </button>
                           </td>
-                          <td>
+                          <td data-label="Active">
                             <button
                               type="button"
                               className="btn btn-sm btn-ghost"
@@ -405,7 +407,7 @@ export default function JobDetailPage() {
                               )}
                             </button>
                           </td>
-                          <td>
+                          <td data-label="Order">
                             <div className="row" style={{ gap: "0.25rem" }}>
                               <button
                                 type="button"
@@ -427,7 +429,7 @@ export default function JobDetailPage() {
                               </button>
                             </div>
                           </td>
-                          <td>
+                          <td data-label="">
                             <div className="row" style={{ gap: "0.25rem", justifyContent: "flex-end" }}>
                               <button
                                 type="button"
@@ -442,7 +444,7 @@ export default function JobDetailPage() {
                               <button
                                 type="button"
                                 className="btn btn-sm btn-ghost"
-                                onClick={() => removeQuestion(question)}
+                                onClick={() => setPendingQuestion(question)}
                                 style={{ color: "var(--red-600)" }}
                               >
                                 Delete
@@ -474,7 +476,7 @@ export default function JobDetailPage() {
               />
             ) : (
               <div className="table-wrap">
-                <table className="data">
+                <table className="data table-cards">
                   <thead>
                     <tr>
                       <th>Candidate</th>
@@ -487,7 +489,7 @@ export default function JobDetailPage() {
                   <tbody>
                     {applications.map((application) => (
                       <tr key={application.id}>
-                        <td>
+                        <td data-label="Candidate">
                           <Link
                             href={`/candidates/${application.candidate_id}`}
                             className="cell-primary row-link"
@@ -495,14 +497,14 @@ export default function JobDetailPage() {
                             {application.candidate_name}
                           </Link>
                         </td>
-                        <td className="text-sm muted">{application.candidate_phone}</td>
-                        <td>
+                        <td className="text-sm muted" data-label="Phone">{application.candidate_phone}</td>
+                        <td data-label="Status">
                           <Badge tone={statusTone(application.recruitment_status)}>
                             {application.recruitment_status.replace(/_/g, " ")}
                           </Badge>
                         </td>
-                        <td className="numeric text-sm">{application.call_count}</td>
-                        <td>
+                        <td className="numeric text-sm" data-label="Calls">{application.call_count}</td>
+                        <td data-label="">
                           <Link
                             href={`/applications/${application.id}`}
                             className="btn btn-sm btn-ghost"
@@ -562,7 +564,11 @@ export default function JobDetailPage() {
 
               <div className="divider mt-2" />
               <div className="mt-2">
-                <button type="button" className="btn btn-danger" onClick={deleteJob}>
+                <button
+                  type="button"
+                  className="btn btn-danger"
+                  onClick={() => setConfirmDeleteJob(true)}
+                >
                   Delete this job
                 </button>
                 <p className="hint mt-1">
@@ -574,6 +580,79 @@ export default function JobDetailPage() {
           </section>
         )}
       </main>
+
+      <Modal
+        open={pendingQuestion !== null}
+        title="Delete this screening question?"
+        tone="danger"
+        onClose={() => setPendingQuestion(null)}
+        footer={
+          <>
+            <button
+              type="button"
+              className="btn"
+              onClick={() => setPendingQuestion(null)}
+              disabled={busy}
+            >
+              Keep question
+            </button>
+            <button
+              type="button"
+              className="btn btn-danger"
+              onClick={confirmRemoveQuestion}
+              disabled={busy}
+            >
+              {busy ? "Deleting…" : "Delete question"}
+            </button>
+          </>
+        }
+      >
+        <p>
+          <strong>{pendingQuestion?.question_text}</strong>
+        </p>
+        <p className="muted text-sm">
+          Answers already captured for this question stay in the call record.
+          Deleting only removes it from this vacancy&apos;s future calls.
+        </p>
+      </Modal>
+
+      <Modal
+        open={confirmDeleteJob}
+        title={`Delete “${job?.title ?? ""}”?`}
+        tone="danger"
+        onClose={() => setConfirmDeleteJob(false)}
+        footer={
+          <>
+            <button
+              type="button"
+              className="btn"
+              onClick={() => setConfirmDeleteJob(false)}
+              disabled={busy}
+            >
+              Cancel
+            </button>
+            <button
+              type="button"
+              className="btn btn-danger"
+              onClick={deleteJob}
+              disabled={busy}
+            >
+              {busy ? "Deleting…" : "Delete job"}
+            </button>
+          </>
+        }
+      >
+        <p>
+          This permanently removes the vacancy and its screening questions. It
+          cannot be undone.
+        </p>
+        <p className="muted text-sm">
+          If the vacancy already has applications the backend will refuse the
+          delete — close the job instead so candidate records are preserved.
+        </p>
+      </Modal>
+
+      <ToastRegion toasts={toasts} onDismiss={dismissToast} />
     </>
   );
 }

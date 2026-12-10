@@ -3,15 +3,17 @@
 /** Excel candidate import with row-level error reporting. */
 
 import Link from "next/link";
+import { usePathname } from "next/navigation";
 import { useRef, useState } from "react";
 
 import { IconDownload, IconUpload } from "@/components/icons";
-import { Alert, PageHead } from "@/components/ui";
+import { Alert, PageBar, PageHead } from "@/components/ui";
 import { ApiError, candidateApi } from "@/lib/api";
 
 import type { ImportSummary } from "@/lib/types";
 
 export default function ImportPage() {
+  const pathname = usePathname();
   const inputRef = useRef<HTMLInputElement>(null);
   const [file, setFile] = useState<File | null>(null);
   const [dragging, setDragging] = useState(false);
@@ -48,21 +50,19 @@ export default function ImportPage() {
 
   return (
     <>
-      <div className="topbar">
-        <div>
-          <div className="topbar-title">Excel import</div>
-          <div className="topbar-sub">Bulk candidate upload</div>
-        </div>
-        <div className="topbar-actions">
+      <PageBar
+        pathname={pathname}
+        subtitle="Bulk candidate upload"
+        actions={
           <a href={candidateApi.templateUrl} className="btn btn-sm" download>
             <IconDownload size={15} /> Template
           </a>
-        </div>
-      </div>
+        }
+      />
 
       <main className="content">
         <PageHead
-          title="Import candidates from Excel"
+          title="Import candidates"
           subtitle="Invalid rows are reported individually and are never silently discarded."
           actions={
             <a href={candidateApi.exportUrl} className="btn" download>
@@ -83,6 +83,30 @@ export default function ImportPage() {
                     <Alert tone="error">{error}</Alert>
                   </div>
                 ) : null}
+
+                <div className="import-spec">
+                  <div>
+                    <span className="import-spec-k">Format</span>
+                    <span>.xlsx or .xlsm, first worksheet only, max 10 MB</span>
+                  </div>
+                  <div>
+                    <span className="import-spec-k">Required columns</span>
+                    <span>Full name, phone number</span>
+                  </div>
+                  <div>
+                    <span className="import-spec-k">Optional columns</span>
+                    <span>
+                      Email, location, experience, skills, permission fields
+                    </span>
+                  </div>
+                  <div>
+                    <span className="import-spec-k">Guarantees</span>
+                    <span>
+                      Rows are validated individually; nothing is partially written
+                      and no row is silently dropped
+                    </span>
+                  </div>
+                </div>
 
                 <div
                   className={`dropzone${dragging ? " dragging" : ""}`}
@@ -124,7 +148,7 @@ export default function ImportPage() {
                 </div>
 
                 {file ? (
-                  <div className="row mt-2" style={{ justifyContent: "flex-end" }}>
+                  <div className="form-actions">
                     <button
                       type="button"
                       className="btn"
@@ -213,7 +237,7 @@ export default function ImportPage() {
                       </span>
                     </div>
                     <div className="table-wrap">
-                      <table className="data">
+                      <table className="data table-cards">
                         <thead>
                           <tr>
                             <th className="numeric" style={{ width: "80px" }}>
@@ -226,9 +250,9 @@ export default function ImportPage() {
                         <tbody>
                           {summary.errors.map((rowError, index) => (
                             <tr key={index}>
-                              <td className="numeric mono">{rowError.row}</td>
-                              <td className="mono text-sm">{rowError.field ?? "—"}</td>
-                              <td className="text-sm">{rowError.message}</td>
+                              <td className="numeric mono" data-label="Row">{rowError.row}</td>
+                              <td className="mono text-sm" data-label="Field">{rowError.field ?? "—"}</td>
+                              <td className="text-sm" data-label="Problem">{rowError.message}</td>
                             </tr>
                           ))}
                         </tbody>
@@ -243,7 +267,7 @@ export default function ImportPage() {
                       <h2>Duplicates skipped</h2>
                     </div>
                     <div className="table-wrap">
-                      <table className="data">
+                      <table className="data table-cards">
                         <thead>
                           <tr>
                             <th className="numeric" style={{ width: "80px" }}>
@@ -257,14 +281,14 @@ export default function ImportPage() {
                         <tbody>
                           {summary.duplicate_rows.map((row, index) => (
                             <tr key={index}>
-                              <td className="numeric mono">{row.row}</td>
-                              <td>
+                              <td className="numeric mono" data-label="Row">{row.row}</td>
+                              <td data-label="Existing candidate">
                                 <Link href={`/candidates/${row.existing_candidate_id}`}>
                                   #{row.existing_candidate_id} {row.existing_candidate_name}
                                 </Link>
                               </td>
-                              <td className="mono text-sm">{row.phone_number}</td>
-                              <td className="text-sm muted">{row.reason}</td>
+                              <td className="mono text-sm" data-label="Phone">{row.phone_number}</td>
+                              <td className="text-sm muted" data-label="Reason">{row.reason}</td>
                             </tr>
                           ))}
                         </tbody>
