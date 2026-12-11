@@ -5,15 +5,148 @@
     "This file is a specification, not a working deployment. Elements marked",
     "UNVERIFIED depend on behaviour that has not been demonstrated on a call.",
     "See M2_7_DOGRAH_RECRUITMENT_WORKFLOW.md for the rationale behind each node",
-    "and for the assumptions this draft makes."
+    "and for the assumptions this draft makes.",
+    "M2.8: the voice-model stack (Deepgram STT -> Groq LLM -> Sarvam TTS) is attached under \"configurations\". The block is a SPECIFICATION: every UUID and api_key is a placeholder. Nothing here is activated."
   ],
+  "configurations": {
+    "_note": [
+      "Verified against Dograh v1.53.0 source, not deployed.",
+      "Three layers, and the split is enforced by pydantic, not convention:",
+      "  1. provider_connections   -> credentials + connection settings (secrets)",
+      "  2. model_configurations   -> behavioural settings (version 3, pipeline mode)",
+      "  3. this workflow override -> connection UUIDs + optional setting overrides",
+      "A credential in layer 2 or 3 is REJECTED by ServiceSettings.reject_connection_fields.",
+      "API keys are stored in provider_connections.credentials, a plain JSON column",
+      "with no at-rest encryption in v1.53.0. Treat the database as a secret store.",
+      "Storing the keys here is impossible by schema; they are supplied at activation."
+    ],
+    "provider_connections": {
+      "deepgram": {
+        "provider": "deepgram",
+        "credentials": {
+          "api_key": "<DEEPGRAM_API_KEY>"
+        },
+        "connection_settings": {
+          "base_url": "https://api.deepgram.com"
+        }
+      },
+      "groq": {
+        "provider": "groq",
+        "credentials": {
+          "api_key": "<GROQ_API_KEY>"
+        },
+        "connection_settings": {}
+      },
+      "sarvam": {
+        "provider": "sarvam",
+        "credentials": {
+          "api_key": "<SARVAM_API_KEY>"
+        },
+        "connection_settings": {}
+      }
+    },
+    "model_configuration": {
+      "version": 3,
+      "mode": "pipeline",
+      "stt": {
+        "settings": {
+          "model": "nova-3-general",
+          "language": "en-IN",
+          "endpointing_ms": 300
+        }
+      },
+      "llm": {
+        "settings": {
+          "model": "openai/gpt-oss-120b",
+          "temperature": 0.1
+        }
+      },
+      "tts": {
+        "settings": {
+          "model": "bulbul:v4-flash",
+          "voice": "simran_en_conversation",
+          "language": "en-IN",
+          "speed": 1.0
+        }
+      }
+    },
+    "model_configuration_override": {
+      "mode": "pipeline",
+      "stt": {
+        "provider_connection_uuid": "<DEEPGRAM_CONNECTION_UUID>",
+        "settings": {
+          "model": "nova-3-general",
+          "language": "en-IN",
+          "endpointing_ms": 300
+        }
+      },
+      "llm": {
+        "provider_connection_uuid": "<GROQ_CONNECTION_UUID>",
+        "settings": {
+          "model": "openai/gpt-oss-120b",
+          "temperature": 0.1
+        }
+      },
+      "tts": {
+        "provider_connection_uuid": "<SARVAM_CONNECTION_UUID>",
+        "settings": {
+          "model": "bulbul:v4-flash",
+          "voice": "simran_en_conversation",
+          "language": "en-IN",
+          "speed": 1.0
+        }
+      }
+    },
+    "llm_fallback": {
+      "_note": [
+        "FallbackPolicy version 1. Only meaningful with a non-Dograh primary",
+        "LLM (require_byok_llm_fallback), which Groq satisfies. Max 2 rules,",
+        "one per condition, enforced by unique_conditions.",
+        "Targets are LEFT EMPTY on purpose: naming a second provider would mean",
+        "verifying a fourth vendor, and every rule.target needs its own",
+        "provider_connection_uuid. Leaving this empty is the honest state."
+      ],
+      "version": 1,
+      "rules": []
+    },
+    "behaviour": {
+      "_note": [
+        "Read from source; these are the values that decide how a stall or a",
+        "silent candidate is handled. Documented here, not configured here."
+      ],
+      "llm_no_output_fallback_ms": 1500,
+      "llm_no_output_fallback_range_ms": [
+        100,
+        10000
+      ],
+      "deepgram_endpointing_ms": 300,
+      "deepgram_endpointing_range_ms": [
+        10,
+        2000
+      ],
+      "deepgram_flux_eot_timeout_ms": 3000,
+      "final_extraction_timeout_s": 20.0,
+      "termination_grace_s": 20.0
+    },
+    "transport": {
+      "_note": "The telephone leg is separate from the voice-model workflow, as required.",
+      "provider": "vobiz",
+      "audio_content_type": "audio/x-mulaw;rate=8000",
+      "vobiz_sample_rate": 8000,
+      "pipeline_max_sample_rate": 16000,
+      "consequence": "Sarvam output is generated wideband and resampled to 8 kHz narrowband."
+    }
+  },
   "name": "Draven Recruitment Screening (draft)",
   "version": 1,
   "nodes": [
     {
       "id": "draven-start-call",
       "type": "startCall",
-      "position": { "x": 0, "y": 0 },
+      "position": {
+        "x": 0,
+        "y": 0
+      },
       "data": {
         "name": "Start Call",
         "greeting": "This call is from Draven, and I am an AI assistant, not a human. This call is about the {{job_title}} role you applied for. Would you like to continue?",
@@ -36,7 +169,10 @@
     {
       "id": "draven-consent",
       "type": "agentNode",
-      "position": { "x": 320, "y": 0 },
+      "position": {
+        "x": 320,
+        "y": 0
+      },
       "data": {
         "name": "Disclosure and consent",
         "prompt": "The candidate has just heard that this is an AI assistant calling about their application. Determine whether they agree to continue. If they say no, or ask not to be contacted, or are unsure, do not proceed: call the End Call tool immediately with reason 'consent_declined'. Do not ask any screening question until they have clearly agreed. Never state or imply that you are a human. If they ask whether the call is recorded, say that you cannot record the call and that their answers are used only to assess this application.",
@@ -57,7 +193,9 @@
             "prompt": "Did the candidate explicitly agree to having their answers used to assess this application? Reply 'granted' only for an unambiguous yes. Reply 'declined' for an unambiguous no. Otherwise reply 'unknown'."
           }
         ],
-        "tool_uuids": ["draven-end-call-tool"]
+        "tool_uuids": [
+          "draven-end-call-tool"
+        ]
       },
       "_note": [
         "UNVERIFIED — the central limitation. STT and transcription are active from",
@@ -75,7 +213,10 @@
     {
       "id": "draven-screening",
       "type": "agentNode",
-      "position": { "x": 640, "y": 0 },
+      "position": {
+        "x": 640,
+        "y": 0
+      },
       "data": {
         "name": "Screening questions",
         "prompt": "Ask the following questions one at a time, in order, and let the candidate finish before asking the next. If they interrupt, stop speaking and address what they said. If at any point they withdraw permission, say 'Thank you, I will stop here and remove your application from AI screening' and call the End Call tool with reason 'consent_withdrawn'. If they ask to speak to a human, or raise a grievance, stop screening and call the End Call tool with reason 'human_requested'. Do not ask anything that is not on this list, and never ask about age, gender, marital status, religion, caste, health, disability or family plans.",
@@ -85,14 +226,40 @@
         "extraction_enabled": true,
         "extraction_prompt": "Extract the candidate's answers to the screening questions from the conversation. Record only what the candidate actually said; leave a field empty rather than inferring an answer.",
         "extraction_variables": [
-          { "name": "years_experience", "type": "number", "prompt": "How many years of relevant experience did the candidate state? Empty if not stated." },
-          { "name": "current_role", "type": "string", "prompt": "What is the candidate's current or most recent job title, as they described it? Empty if not stated." },
-          { "name": "notice_period", "type": "string", "prompt": "What notice period did the candidate state? Empty if not stated." },
-          { "name": "expected_salary", "type": "string", "prompt": "What compensation expectation did the candidate state, in their own words? Empty if not stated." },
-          { "name": "ai_permission_withdrawn", "type": "boolean", "prompt": "Did the candidate explicitly withdraw or revoke permission to be screened by an AI, at any point in the call? True only for an explicit withdrawal." },
-          { "name": "end_reason", "type": "string", "prompt": "Why did the call end? One of: completed, consent_withdrawn, consent_declined, human_requested, no_answer." }
+          {
+            "name": "years_experience",
+            "type": "number",
+            "prompt": "How many years of relevant experience did the candidate state? Empty if not stated."
+          },
+          {
+            "name": "current_role",
+            "type": "string",
+            "prompt": "What is the candidate's current or most recent job title, as they described it? Empty if not stated."
+          },
+          {
+            "name": "notice_period",
+            "type": "string",
+            "prompt": "What notice period did the candidate state? Empty if not stated."
+          },
+          {
+            "name": "expected_salary",
+            "type": "string",
+            "prompt": "What compensation expectation did the candidate state, in their own words? Empty if not stated."
+          },
+          {
+            "name": "ai_permission_withdrawn",
+            "type": "boolean",
+            "prompt": "Did the candidate explicitly withdraw or revoke permission to be screened by an AI, at any point in the call? True only for an explicit withdrawal."
+          },
+          {
+            "name": "end_reason",
+            "type": "string",
+            "prompt": "Why did the call end? One of: completed, consent_withdrawn, consent_declined, human_requested, no_answer."
+          }
         ],
-        "tool_uuids": ["draven-end-call-tool"],
+        "tool_uuids": [
+          "draven-end-call-tool"
+        ],
         "add_global_prompt": true
       },
       "_note": [
@@ -106,7 +273,10 @@
     {
       "id": "draven-final-disclosure",
       "type": "agentNode",
-      "position": { "x": 960, "y": 0 },
+      "position": {
+        "x": 960,
+        "y": 0
+      },
       "data": {
         "name": "Final disclosure and close",
         "prompt": "Thank the candidate. Tell them, in one sentence, that their answers will be used only to assess this application and that they can ask for them to be deleted at any time. Then call the End Call tool with reason 'completed'. If they withdraw permission during this closing, call the End Call tool immediately with reason 'consent_withdrawn' instead.",
@@ -115,9 +285,15 @@
         "extraction_enabled": true,
         "extraction_prompt": "Confirm whether the closing statement was delivered and whether permission was withdrawn at the end.",
         "extraction_variables": [
-          { "name": "ai_permission_withdrawn", "type": "boolean", "prompt": "Did the candidate withdraw permission during the closing? True only for an explicit withdrawal." }
+          {
+            "name": "ai_permission_withdrawn",
+            "type": "boolean",
+            "prompt": "Did the candidate withdraw permission during the closing? True only for an explicit withdrawal."
+          }
         ],
-        "tool_uuids": ["draven-end-call-tool"]
+        "tool_uuids": [
+          "draven-end-call-tool"
+        ]
       },
       "_note": [
         "UNVERIFIED: whether the closing completes before the End Call tool fires.",
@@ -129,7 +305,10 @@
     {
       "id": "draven-end-node",
       "type": "endCall",
-      "position": { "x": 1280, "y": 0 },
+      "position": {
+        "x": 1280,
+        "y": 0
+      },
       "data": {
         "name": "End Call"
       },
@@ -141,7 +320,10 @@
     {
       "id": "draven-webhook",
       "type": "webhook",
-      "position": { "x": 1280, "y": 240 },
+      "position": {
+        "x": 1280,
+        "y": 240
+      },
       "data": {
         "name": "Report outcome to Draven",
         "enabled": true,
@@ -173,12 +355,17 @@
     {
       "id": "draven-global",
       "type": "globalNode",
-      "position": { "x": 0, "y": 240 },
+      "position": {
+        "x": 0,
+        "y": 240
+      },
       "data": {
         "name": "Global rules",
         "prompt": "You are an AI assistant conducting a job screening call for Draven. You are not a human and must never imply that you are. Keep every answer short. Never ask about protected characteristics. Never promise an outcome, a salary, or a start date. If the candidate asks to speak to a person, or complains, stop and end the call politely."
       },
-      "_note": ["Applied to every agentNode via add_global_prompt."]
+      "_note": [
+        "Applied to every agentNode via add_global_prompt."
+      ]
     },
     {
       "id": "draven-end-call-tool",
