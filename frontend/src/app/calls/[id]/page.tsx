@@ -332,7 +332,20 @@ export default function CallReviewPage() {
       />
 
       <main className="content">
-        <SimulatedBanner />
+        {/*
+          Driven by the call's own provider, not the global build flag. A page that
+          stamps "SIMULATION" on a real call is worse than one that says nothing:
+          it is exactly the mislabelling this product must never do.
+        */}
+        {call && call.call_provider !== "mock" ? (
+          <Alert tone="warning" title="Real call">
+            This was a real telephone call placed through the configured telephony
+            provider. Recording was disabled. The transcript below is what was
+            spoken.
+          </Alert>
+        ) : (
+          <SimulatedBanner />
+        )}
 
         <div className="spacer-md" />
 

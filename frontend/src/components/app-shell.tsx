@@ -122,9 +122,18 @@ export function AppShell({ children }: { children: React.ReactNode }) {
 
         <div className="sidebar-foot">
           <div style={{ marginBottom: "0.3rem" }}>
-            <strong>SIMULATION MODE</strong>
+            <strong>{health && !health.simulated_calls_only ? "REAL CALLING" : "SIMULATION MODE"}</strong>
           </div>
-          No real calls are placed in this build.
+          {/*
+            Driven by the backend, not hardcoded. This text used to read "No real
+            calls are placed in this build" unconditionally, which becomes a lie the
+            moment CALL_PROVIDER is switched to a real provider — and a console that
+            mislabels a real call as simulated is the one thing this product must
+            never do.
+          */}
+          {health && !health.simulated_calls_only
+            ? "Real calls are enabled. Recording stays disabled."
+            : "No real calls are placed in this build."}
           {health ? (
             <div style={{ marginTop: "0.35rem" }}>
               v{health.version} · schema {health.schema_version}

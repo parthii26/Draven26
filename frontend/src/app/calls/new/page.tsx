@@ -55,6 +55,9 @@ function CallConsole() {
   const [acknowledged, setAcknowledged] = useState(false);
   const [starting, setStarting] = useState(false);
   const [callError, setCallError] = useState<string | null>(null);
+  // Real vs simulated is a backend fact, not a UI assumption. Everything this
+  // console says about what will happen to the candidate is derived from it.
+  const [simulated, setSimulated] = useState<boolean>(true);
   const [blockReasons, setBlockReasons] = useState<string[]>([]);
   const [metadata, setMetadata] = useState<Metadata | null>(null);
 
@@ -82,6 +85,22 @@ function CallConsole() {
       )
       .finally(() => setLoading(false));
   }, [applicationId]);
+
+  useEffect(() => {
+    // Best-effort: if health cannot be read, keep the conservative "simulated"
+    // reading. Understating a real call would be the wrong direction; overstating
+    // one would be worse, so the fallback is the label that promises nothing.
+    let cancelled = false;
+    systemApi
+      .health()
+      .then((h) => {
+        if (!cancelled) setSimulated(h.simulated_calls_only);
+      })
+      .catch(() => undefined);
+    return () => {
+      cancelled = true;
+    };
+  }, []);
 
   useEffect(() => {
     if (!Number.isFinite(applicationId) || applicationId <= 0) {
@@ -150,7 +169,7 @@ function CallConsole() {
     <>
       <PageBar
         pathname={pathname}
-        detailLabel="New simulated call"
+        detailLabel={simulated ? "New simulated call" : "New screening call"}
         subtitle={`${candidate.full_name} · ${job.title}`}
         actions={
           <Link href={`/applications/${applicationId}`} className="btn btn-sm">
@@ -161,7 +180,7 @@ function CallConsole() {
 
       <main className="content">
         <PageHead
-          title="Simulated screening call"
+          title={simulated ? "Simulated screening call" : "Screening call"}
           subtitle="Review the questions, confirm permissions, then deliver the AI disclosure."
         />
 
@@ -469,12 +488,13 @@ function CallConsole() {
                       disabled={!acknowledged || starting}
                     >
                       {starting ? <span className="spinner" /> : <IconPhone size={16} />}
-                      Start simulated call
+                      {simulated ? "Start simulated call" : "Start call"}
                     </button>
                   </div>
                   <p className="hint" style={{ marginBottom: 0 }}>
-                    Starts the local mock engine only. No telephone call is placed
-                    and no audio is captured.
+                    {simulated
+                      ? "Starts the local mock engine only. No telephone call is placed and no audio is captured."
+                      : "Places a real telephone call. The candidate hears a fixed AI disclosure and must press 1 to permit AI processing before any audio reaches the speech model. Recording stays disabled."}
                   </p>
                 </div>
               </>
@@ -485,7 +505,7 @@ function CallConsole() {
                 </div>
                 <div>
                   <div style={{ fontWeight: 650, fontSize: "1.05rem" }}>
-                    Simulated call in progress…
+                    {simulated ? "Simulated call in progress…" : "Call in progress…"}
                   </div>
                   <p className="muted text-sm" style={{ marginTop: "0.35rem" }}>
                     Generating the synthetic transcript and extracting screening

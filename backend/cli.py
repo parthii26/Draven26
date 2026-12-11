@@ -1,9 +1,10 @@
 """Developer CLI: database setup, demo data, health.
 
-    python cli.py init-db        # create/upgrade the schema
-    python cli.py seed-demo      # insert synthetic demo candidates and jobs
-    python cli.py reset-db       # DROP everything and recreate (destructive)
-    python cli.py status         # show schema version and row counts
+python cli.py init-db        # create/upgrade the schema
+python cli.py seed-demo      # insert synthetic demo candidates and jobs
+python cli.py reset-db       # DROP everything and recreate (destructive)
+python cli.py status         # show schema version and row counts
+python cli.py demo-seed      # seed the ISOLATED demonstration database
 """
 
 from __future__ import annotations
@@ -34,8 +35,7 @@ def cmd_init_db() -> int:
 
 def cmd_reset_db() -> int:
     answer = input(
-        f"This will DELETE all Draven data in {settings.database_url}\n"
-        "Type 'yes' to continue: "
+        f"This will DELETE all Draven data in {settings.database_url}\nType 'yes' to continue: "
     )
     if answer.strip().lower() != "yes":
         logger.info("Aborted.")
@@ -65,6 +65,58 @@ def cmd_seed_demo() -> int:
     return 0
 
 
+def cmd_demo_seed() -> int:
+    """Seed the isolated demonstration workspace.
+
+    Refuses to run unless ``DATABASE_URL`` points at a demo database. The whole point
+    of the demonstration is that synthetic records never share a file with real ones,
+    so isolation is enforced here rather than documented as a convention someone has
+    to remember.
+    """
+    from app.demo_workspace import seed_demo_workspace
+    from app.schema import init_db as _init
+
+    url = settings.database_url
+    if "demo" not in url.lower():
+        logger.error(
+            "Refusing to seed demo data into %s.\n"
+            "Point DATABASE_URL at a dedicated demo database first, for example:\n"
+            "    set DATABASE_URL=sqlite:///./data/draven-demo.db",
+            url,
+        )
+        return 2
+
+    settings.ensure_directories()
+    _init(verbose=False)
+    db = SessionLocal()
+    try:
+        summary = seed_demo_workspace(db)
+    finally:
+        db.close()
+
+    logger.info("Demo workspace: %s", url)
+    print()
+    print(f"  Vacancy   : {summary['job_title']} (job {summary['job_id']})")
+    print(f"  Candidate : {summary['candidate_name']} (candidate {summary['candidate_id']})")
+    print(f"  Application: {summary['application_id']}")
+    print(
+        f"  Questions : {summary['questions_total']} "
+        f"({summary['questions_created']} created this run)"
+    )
+    if summary["candidate_has_usable_phone"]:
+        print("  Phone    : an authorised test number is on file")
+    else:
+        print("  Phone    : none yet — enter your own authorised number in the candidate screen")
+    print()
+    from app.demo_workspace import describe_missing_prerequisites
+
+    print("  Outstanding before a real call:")
+    for item in describe_missing_prerequisites():
+        print(f"    - {item}")
+    print()
+    return 0
+
+
 def cmd_status() -> int:
     from app.models import Application, AuditEvent, Call, Candidate, Job, ScreeningAnswer
 
@@ -76,7 +128,7 @@ def cmd_status() -> int:
     print(f"Schema version   : {version}")
     print(f"Tables           : {', '.join(table_names())}")
     print(f"Call provider    : {settings.call_provider} (simulated only)")
-    print(f"Authentication   : disabled (local development)")
+    print("Authentication   : disabled (local development)")
     print()
 
     db = SessionLocal()
@@ -101,7 +153,11 @@ def main(argv: list[str] | None = None) -> int:
     sub = parser.add_subparsers(dest="command", required=True)
     sub.add_parser("init-db", help="Create or upgrade the database schema")
     sub.add_parser("reset-db", help="Drop and recreate all tables (destructive)")
-    sub.add_parser("seed-demo", help="Insert synthetic demo data")
+    sub.add_parser("seed-demo", help="Insert synthetic demo data into the app DB")
+    sub.add_parser(
+        "demo-seed",
+        help="Seed the ISOLATED demonstration workspace (requires a *demo* DATABASE_URL)",
+    )
     sub.add_parser("status", help="Show schema version and row counts")
 
     args = parser.parse_args(argv)
@@ -109,6 +165,7 @@ def main(argv: list[str] | None = None) -> int:
         "init-db": cmd_init_db,
         "reset-db": cmd_reset_db,
         "seed-demo": cmd_seed_demo,
+        "demo-seed": cmd_demo_seed,
         "status": cmd_status,
     }
     return handlers[args.command]()
