@@ -6,7 +6,7 @@ import Link from "next/link";
 import { useParams, usePathname, useRouter } from "next/navigation";
 import { useCallback, useEffect, useState } from "react";
 
-import { IconCheck, IconPlus, IconX } from "@/components/icons";
+import { IconCheck, IconPhone, IconPlus, IconX } from "@/components/icons";
 import { useToasts } from "@/components/toast";
 import {
   Alert,
@@ -505,12 +505,24 @@ export default function JobDetailPage() {
                         </td>
                         <td className="numeric text-sm" data-label="Calls">{application.call_count}</td>
                         <td data-label="">
-                          <Link
-                            href={`/applications/${application.id}`}
-                            className="btn btn-sm btn-ghost"
-                          >
-                            Open
-                          </Link>
+                          <div className="row">
+                            {/* The individual "Call Candidate" action, straight from
+                                the vacancy's applicant list — so the operator never has
+                                to guess which job a candidate belongs to. */}
+                            <Link
+                              href={`/calls/new?applicationId=${application.id}`}
+                              className="btn btn-sm btn-primary"
+                              title="Review the questions, then start a simulated screening call"
+                            >
+                              <IconPhone size={14} /> Call
+                            </Link>
+                            <Link
+                              href={`/applications/${application.id}`}
+                              className="btn btn-sm btn-ghost"
+                            >
+                              Open
+                            </Link>
+                          </div>
                         </td>
                       </tr>
                     ))}

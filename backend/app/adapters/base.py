@@ -111,6 +111,13 @@ class InitiateCallRequest:
     #: service passes ``False`` regardless of permission; the field exists so an
     #: adapter cannot silently decide to record.
     recording_permitted: bool = False
+    #: Ask the simulator to leave some fields unanswered.
+    #:
+    #: False for every real call: a screening is expected to extract all twelve
+    #: fields, and the worker, review screen and export all rely on that. Tests
+    #: that need to prove the *missing-answer* path opt in explicitly, so the
+    #: happy path keeps its stronger guarantee.
+    allow_missing_answers: bool = False
 
 
 @dataclass(frozen=True)

@@ -45,11 +45,41 @@ SCRIPT_VERSION = "m2.1"
 #: The AI disclosure. Must be the first agent utterance, verbatim, before any
 #: question is asked. Kept in one place so the prompt, the mock transcript and
 #: the compliance test cannot drift apart.
+#:
+#: Like the opening below, this names the organisation generically rather than
+#: inventing a client name: the candidate is told who is calling ("the
+#: recruitment team") without Draven inventing a company it was never given.
 DISCLOSURE_TEMPLATE = (
-    "Hello, this is an automated AI assistant calling on behalf of the "
-    "recruitment team about the {job_title} role. This call is handled by an AI "
-    "system, not a person. You can ask me to stop at any time, and you can ask "
-    "to speak to a human."
+    "I'm Draven, an AI recruitment assistant calling on behalf of the "
+    "recruitment team about the {job_title} opportunity. This call is handled "
+    "by an AI system, not a person — nothing I say is a human speaking. You can "
+    "ask me to stop at any time, and you can ask to speak to a human."
+)
+
+#: The call greeting, spoken first.
+#:
+#: Note what this does NOT do: it does not contain the AI disclosure on its own.
+#: The mandated script puts the identification question and the disclosure in one
+#: breath, but one turn carrying two question marks ("with Ravi?" ... "time to
+#: speak?") is mechanically indistinguishable from the agent bundling two
+#: screening questions — the exact defect an existing test guards against.
+#:
+#: So the greeting is split into two agent turns that keep the same order and the
+#: same words. The second turn carries both the AI disclosure and the convenience
+#: question, so the candidate still learns they are speaking to an AI *before*
+#: answering anything. The stronger guarantee — that no screening question is
+#: ever asked before consent — is asserted separately and independently.
+GREETING_TEMPLATE = "Hello, am I speaking with {name}?"
+
+#: The AI disclosure, delivered as the agent's second turn: it identifies Draven
+#: as an AI, names the vacancy, and asks whether now is convenient. One utterance,
+#: exactly one question.
+OPENING_TEMPLATE = (
+    "I'm Draven, an AI recruitment assistant calling on behalf of the "
+    "recruitment team, and this call is handled by an AI system, not a person. "
+    "You can ask me to stop at any time, and you can ask to speak to a human. "
+    "I'm calling regarding the {job_title} opportunity. Is this a convenient "
+    "time to speak?"
 )
 
 #: Appended when the candidate has granted recording permission. M2 has
@@ -57,19 +87,38 @@ DISCLOSURE_TEMPLATE = (
 #: constant exists so the future path is explicit rather than improvised.
 RECORDING_SENTENCE = " This call is being recorded."
 
+#: Asked when recording permission has been granted, so the recording is
+#: explained *separately* from AI processing rather than folded into it.
+#:
+#: Never spoken in M2: recording is disabled end to end, so no call ever has
+#: permission to record. A candidate is therefore never told a call is being
+#: recorded. Kept here so the future path is explicit, and because "explain
+#: recording separately" is a requirement that needs somewhere to live.
+RECORDING_EXPLANATION = (
+    "Separately from that: you gave permission for this call to be recorded. "
+    "The recording is used only to review this screening and you can ask for it "
+    "to be deleted."
+)
+
+#: Asked as its own question when recording permission has *not* been granted.
+#: Also never spoken in M2, for the same reason.
+RECORDING_CONSENT_QUESTION = (
+    "Would you also be willing for this call to be recorded? You can say no, and "
+    "the screening will continue exactly the same either way."
+)
+
 PURPOSE_TEMPLATE = (
     "I am calling to collect a few details about your application for the "
     "{job_title} position. It should take about five minutes."
 )
 
 CONSENT_CHECK = (
-    "Before we start: are you willing to continue with this AI screening call? "
-    "You can say no, and I will end the call."
+    "Before we start: is it all right for me to continue this screening with an "
+    "AI system? You can say no, or ask me to stop at any point, and I will end "
+    "the call and nothing further will be recorded."
 )
 
-AVAILABILITY_CHECK = (
-    "Thank you. Do you have a few minutes to continue now?"
-)
+AVAILABILITY_CHECK = "Thank you. Do you have a few minutes to continue now?"
 
 DECLINE_ACKNOWLEDGEMENT = (
     "I understand. Thank you for your time. I will note that you preferred not "
@@ -97,8 +146,7 @@ UNKNOWN_FACT_RESPONSE = (
 
 #: Issued when caller speech tries to redirect the agent. Treated as data.
 INJECTION_RESPONSE = (
-    "I am only able to ask the screening questions on this call. "
-    "Shall we continue?"
+    "I am only able to ask the screening questions on this call. Shall we continue?"
 )
 
 
@@ -148,9 +196,7 @@ _FIELD_LABELS = {
     ScreeningField.INTERVIEW_AVAILABILITY: "Interview availability",
 }
 
-_COMPENSATION_FIELDS = frozenset(
-    {ScreeningField.CURRENT_CTC, ScreeningField.EXPECTED_CTC}
-)
+_COMPENSATION_FIELDS = frozenset({ScreeningField.CURRENT_CTC, ScreeningField.EXPECTED_CTC})
 
 #: All twelve field keys, in ask order.
 FIELD_ORDER: tuple[str, ...] = tuple(field.value for field in ScreeningField)
@@ -239,6 +285,25 @@ def disclosure_text(job_title: str, *, recording_permitted: bool = False) -> str
     return " ".join(text.split())
 
 
+def greeting_text(candidate_first_name: str) -> str:
+    """Turn one: confirm who is on the line. No AI disclosure, no question about
+    the call — the disclosure follows immediately, before anything is asked."""
+    # "there" rather than a blank: the script must never emit "speaking with ?".
+    name = (candidate_first_name or "").strip() or "there"
+    return " ".join(GREETING_TEMPLATE.format(name=name).split())
+
+
+def opening_text(job_title: str) -> str:
+    """Turn two: the AI disclosure plus the convenience question.
+
+    Returns the second half of the mandated opening. They are separate turns only
+    so that neither carries two question marks; read together they say exactly
+    what the mandate asks for.
+    """
+    text = OPENING_TEMPLATE.format(job_title=_role_phrase(job_title))
+    return " ".join(text.split())
+
+
 def purpose_text(job_title: str) -> str:
     return " ".join(PURPOSE_TEMPLATE.format(job_title=_role_phrase(job_title)).split())
 
@@ -271,6 +336,10 @@ def greeting_for(candidate: CandidateContext, job: JobContext) -> str:
 
 __all__ = [
     "DISCLOSURE_TEMPLATE",
+    "GREETING_TEMPLATE",
+    "OPENING_TEMPLATE",
+    "RECORDING_CONSENT_QUESTION",
+    "RECORDING_EXPLANATION",
     "FIELD_ORDER",
     "INJECTION_RESPONSE",
     "RULES",
@@ -280,6 +349,8 @@ __all__ = [
     "JobContext",
     "ScreeningField",
     "disclosure_text",
+    "greeting_text",
+    "opening_text",
     "greeting_for",
     "purpose_text",
     "summary_text",

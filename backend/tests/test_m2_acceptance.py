@@ -645,9 +645,13 @@ def test_11_transcript_is_stored_in_conversation_order(
     timestamps = [turn["at_seconds"] for turn in entries]
     assert timestamps == sorted(timestamps), "timestamps must increase"
 
-    # The disclosure is the first agent speech, before any question.
+    # The disclosure arrives in the opening, before any screening question. The
+    # opening is two agent turns (greeting, then disclosure), so it is bounded to
+    # those two rather than asserted on the first alone.
     agent_turns = [t for t in entries if t["speaker"] == "ai_agent"]
-    assert "not a person" in agent_turns[0]["text"].lower()
+    opening = " ".join(t["text"].lower() for t in agent_turns[:2])
+    assert "am i speaking with" in opening
+    assert "not a person" in opening
 
 
 # --------------------------------------------------------------------- #

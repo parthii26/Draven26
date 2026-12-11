@@ -56,10 +56,14 @@ from app.adapters.base import (
 )
 from app.adapters.conversation import (
     CLOSING,
+    CONSENT_CHECK,
     FIELD_ORDER,
     WITHDRAWAL_ACKNOWLEDGEMENT,
     ScreeningField,
     disclosure_text,
+    greeting_text,
+    opening_text,
+    purpose_text,
 )
 from app.adapters.dograh_boundary import DOGRAH_PROVIDER
 from app.config import settings
@@ -186,6 +190,60 @@ def _synthetic_answer(field_key: str, seed: int) -> str:
     return _pick(_GENERIC_ANSWERS, seed)
 
 
+#: Replies that contain no extractable answer. Used to simulate a candidate
+#: declining a specific question, so the missing-answer path is real.
+_NON_ANSWERS: tuple[str, ...] = (
+    "I would rather not say.",
+    "I do not have that figure to hand, sorry.",
+    "Can we skip that one for now?",
+    "I am not sure, to be honest.",
+)
+
+
+#: Follow-up questions, keyed by the kind of answer they clarify. Deliberately
+#: specific to the field: "could you confirm that in more detail?" after a
+#: yes/no relocation question is nonsense, and a screening call that repeats one
+#: sentence for every field does not read as a conversation.
+_FOLLOW_UPS: dict[str, tuple[str, ...]] = {
+    "current_employment_status": (
+        "Thanks. And are you serving notice at the moment, or already between roles?",
+    ),
+    "total_experience": ("Thank you. Does that include any internships, or is it all full-time?",),
+    "relevant_experience": (
+        "Got it. Which parts of that were on the specific stack this role uses?",
+    ),
+    "current_ctc": (
+        "Thank you. Is that the fixed component only, or does it include variable pay?",
+    ),
+    "expected_ctc": ("Understood. Is that a firm expectation, or is there some flexibility?",),
+    "notice_period": ("Thank you. Is that negotiable with your current employer at all?",),
+    "last_working_day": ("Thanks. Is that date confirmed, or still to be agreed?",),
+    "current_location": ("Thank you. Are you currently based there full time?",),
+    "relocation_willingness": ("That is helpful. Would that depend on relocation support?",),
+    "relevant_skills": ("Thank you. How recently have you worked with those day to day?",),
+    "job_interest": ("Thank you. What in particular drew you to this role?",),
+    "interview_availability": (
+        "Thanks. Would earlier in the day or later generally suit you better?",
+    ),
+}
+
+#: Candidate replies to a follow-up, varied by seed.
+_FOLLOW_UP_REPLIES: tuple[str, ...] = (
+    "Yes, that is accurate — happy to go into more detail at the interview.",
+    "That is right, yes. I can share specifics when we speak properly.",
+    "Broadly yes, though the exact details I would confirm in writing.",
+    "Yes — I would rather confirm the precise figures at the interview stage.",
+)
+
+
+def _follow_up_for(field_key: str, seed: int) -> str:
+    """Pick a clarifying question appropriate to this field."""
+    options = _FOLLOW_UPS.get(field_key)
+    if not options:
+        return "Thank you. Could you say a little more about that?"
+    return options[seed % len(options)]
+
+
 def _confidence(seed: int) -> float:
     """Plausible confidence in the 0.62–0.97 band, deterministic per field."""
     return round(0.62 + (seed % 36) / 100.0, 2)
@@ -289,7 +347,9 @@ def build_documented_payload(
             gathered[answer.field_key] = answer.answer
 
     payload: Dict[str, object] = {
-        "id": int(run.external_call_id.split("-")[-1]) if run.external_call_id.split("-")[-1].isdigit() else 0,
+        "id": int(run.external_call_id.split("-")[-1])
+        if run.external_call_id.split("-")[-1].isdigit()
+        else 0,
         "workflow_id": workflow_id,
         "name": f"Simulated screening run {run.external_call_id}",
         "mode": "outbound",
@@ -495,9 +555,7 @@ def force_incomplete(external_call_id: str) -> bool:
         return False
     run.is_completed = True
     run.payload = {
-        key: value
-        for key, value in (run.payload or {}).items()
-        if key != "gathered_context"
+        key: value for key, value in (run.payload or {}).items() if key != "gathered_context"
     }
     run.payload["is_completed"] = True
     run.payload["gathered_context"] = {"extracted_text": "unclassified result"}
@@ -506,12 +564,8 @@ def force_incomplete(external_call_id: str) -> bool:
 
 def _refresh_payload(run: "_SimulatedRun") -> None:
     """Re-render a run's payload after its state was changed by a test helper."""
-    draven_call_id = int(
-        (run.payload.get("initial_context") or {}).get("draven_call_id") or 0
-    )
-    question_keys = list(
-        (run.payload.get("initial_context") or {}).get("question_keys") or []
-    )
+    draven_call_id = int((run.payload.get("initial_context") or {}).get("draven_call_id") or 0)
+    question_keys = list((run.payload.get("initial_context") or {}).get("question_keys") or [])
     run.payload = build_documented_payload(
         run,
         draven_call_id=draven_call_id,
@@ -555,17 +609,13 @@ class MockDograhAdapter(CallEngineAdapter):
         """
         if settings.call_provider != SIMULATION_PROVIDER:
             # Defence in depth: config already refuses non-mock providers.
-            raise RuntimeError(
-                f"Call provider {settings.call_provider!r} is not available in M2."
-            )
+            raise RuntimeError(f"Call provider {settings.call_provider!r} is not available in M2.")
 
         if request.recording_permitted:
             # M2 has recording disabled end to end. Refusing loudly is safer than
             # silently ignoring the flag and leaving a caller to assume audio
             # exists somewhere.
-            raise RuntimeError(
-                "MockDograhAdapter refuses recording: recording is disabled in M2."
-            )
+            raise RuntimeError("MockDograhAdapter refuses recording: recording is disabled in M2.")
 
         stamp = datetime.now(timezone.utc).strftime("%Y%m%d%H%M%S")
         seed = _seed_for(request.candidate_first_name, request.candidate_phone, stamp)
@@ -580,15 +630,11 @@ class MockDograhAdapter(CallEngineAdapter):
         run.payload = build_documented_payload(
             run,
             draven_call_id=request.draven_call_id,
-            question_keys=[
-                str(q.get("field_key", "")) for q in request.questions
-            ],
+            question_keys=[str(q.get("field_key", "")) for q in request.questions],
         )
         # The transcript is served from a local document, exactly as a real
         # download endpoint would serve it: a URL, resolved without a network.
-        _TRANSCRIPT_STORE[external_call_id] = [
-            _provider_turn(turn) for turn in run.turns
-        ]
+        _TRANSCRIPT_STORE[external_call_id] = [_provider_turn(turn) for turn in run.turns]
 
         _RUN_STORE.put(run)
 
@@ -796,10 +842,24 @@ class MockDograhAdapter(CallEngineAdapter):
         # --- 1. Connect -------------------------------------------------
         add_turn("system", "Simulated call connected. No real telephone line is in use.")
 
-        # --- 2. Disclosure (always the first agent utterance) -----------
-        disclosure = disclosure_text(request.job_title, recording_permitted=False)
-        disclosure_turn = add_turn("ai_agent", disclosure)
-        _ = disclosure_turn
+        # --- 2. Opening: greeting, then AI disclosure + convenience ------
+        #
+        # Two agent turns rather than one, so neither carries two question marks
+        # (see GREETING_TEMPLATE in conversation.py). Read together they say
+        # exactly what the mandated script says, and the candidate has been told
+        # they are speaking to an AI *before* answering the convenience question.
+        add_turn("ai_agent", greeting_text(request.candidate_first_name))
+        cursor += rng.randint(4, 8)
+        # The candidate confirms their own name — never a hardcoded one. A
+        # transcript that answers a Priya with "this is Ravi speaking" is a
+        # visible wrong-name bug in every demo.
+        _name = (request.candidate_first_name or "").strip()
+        add_turn(
+            "candidate",
+            f"Yes, this is {_name} speaking." if _name else "Yes, speaking.",
+        )
+        cursor += rng.randint(4, 8)
+        add_turn("ai_agent", opening_text(request.job_title))
 
         # --- 3. Consent check ------------------------------------------
         # A deterministic minority of simulated candidates decline, so the
@@ -808,7 +868,10 @@ class MockDograhAdapter(CallEngineAdapter):
         declines = base_seed % 23 == 0
 
         if declines:
-            add_turn("candidate", "Before you continue — I would rather not do this with an AI. Please stop.")
+            add_turn(
+                "candidate",
+                "Before you continue — I would rather not do this with an AI. Please stop.",
+            )
             add_turn("ai_agent", WITHDRAWAL_ACKNOWLEDGEMENT)
             add_turn("system", "Call ended after the candidate withdrew AI-processing permission.")
             cursor += rng.randint(20, 40)
@@ -826,19 +889,25 @@ class MockDograhAdapter(CallEngineAdapter):
                 failure_reason="Candidate withdrew AI-processing permission during the call.",
             )
 
-        # --- 4. Continue --------------------------------------------------
-        add_turn("candidate", "Yes, I understand. That is fine — please go ahead.")
+        # --- 4. Purpose, then the explicit AI-processing consent request ---
+        add_turn("candidate", "Yes, this is a good time — please go ahead.")
         cursor += rng.randint(6, 12)
 
-        first_name = request.candidate_first_name or "there"
-        add_turn(
-            "ai_agent",
-            f"Hello {first_name}, thank you for taking my call. I am calling to "
-            f"collect a few details about your application for the {request.job_title} "
-            "position. It should take about five minutes. Do you have a few minutes "
-            "to continue now?",
-        )
-        add_turn("candidate", "Yes, I have a few minutes. Please go ahead.")
+        add_turn("ai_agent", purpose_text(request.job_title))
+        cursor += rng.randint(4, 10)
+
+        # Recording is never requested in M2, and asking would be wrong twice
+        # over: recording is disabled end to end (``settings.recording_enabled``
+        # is False), so a granted permission could never be honoured, and asking
+        # a candidate to consent to something that will not happen is a consent
+        # defect rather than a courtesy.
+        #
+        # So neither RECORDING_CONSENT_QUESTION nor RECORDING_EXPLANATION is
+        # spoken here. They exist for the milestone that enables recording, and
+        # the test suite asserts they never reach a candidate while it is off.
+        add_turn("ai_agent", CONSENT_CHECK)
+        cursor += rng.randint(4, 10)
+        add_turn("candidate", "Yes, I understand, and that is fine. Please go ahead.")
         cursor += rng.randint(20, 40)
 
         declined = False
@@ -853,26 +922,65 @@ class MockDograhAdapter(CallEngineAdapter):
             if not question_text:
                 continue
 
-            answer_seed = _seed_for(field_key, str(request.draven_call_id), request.candidate_first_name)
+            answer_seed = _seed_for(
+                field_key, str(request.draven_call_id), request.candidate_first_name
+            )
 
             add_turn("ai_agent", question_text)
             cursor += rng.randint(8, 18)
+
+            # A deterministic minority of fields get no usable answer, so the
+            # "missing answer" path is exercised by the seeded demo data rather
+            # than only by a hand-built fixture. The agent must never invent a
+            # value: the field is simply left without an extracted answer.
+            #
+            # Opt-in per call (`allow_missing_answers`), not global: a normal
+            # screening is expected to extract every field, and making gaps
+            # unconditional would silently weaken the happy-path guarantee that
+            # the worker, the review screen and the export all rely on.
+            unanswered = bool(request.allow_missing_answers) and answer_seed % 7 == 0
+            if unanswered:
+                add_turn("candidate", _NON_ANSWERS[answer_seed % len(_NON_ANSWERS)])
+                cursor += rng.randint(10, 20)
+                # Ask once more — a screening call does not silently accept a
+                # non-answer — then move on and record nothing.
+                add_turn(
+                    "ai_agent",
+                    "Sorry, I did not catch that. Could you tell me briefly?",
+                )
+                cursor += rng.randint(6, 12)
+                add_turn("candidate", "I would rather not say, if that is all right.")
+                cursor += rng.randint(8, 16)
+
+                # Record the gap explicitly. Skipping the field entirely would
+                # hide the difference between "asked and declined" and "never
+                # asked" — the review screen must show that the question was put
+                # to the candidate and no answer was given.
+                answers.append(
+                    ExtractedAnswer(
+                        field_key=field_key,
+                        question_text=question_text,
+                        answer=None,
+                        confidence=None,
+                        evidence_turn_index=None,
+                        display_order=display_order,
+                    )
+                )
+                continue
 
             answer = _synthetic_answer(field_key, answer_seed)
             answer_turn = add_turn("candidate", answer)
             cursor += rng.randint(10, 30)
 
             # Occasional clarifying follow-up, to look like a real screening.
+            #
+            # The phrasing is chosen per field rather than fixed: the same
+            # sentence five times in one call is the clearest tell that a script
+            # is being replayed rather than a conversation happening.
             if per_question_turns > 1 and answer_seed % 3 == 0:
-                add_turn(
-                    "ai_agent",
-                    "Thank you. Could you just confirm that in a little more detail?",
-                )
+                add_turn("ai_agent", _follow_up_for(field_key, answer_seed))
                 cursor += rng.randint(6, 12)
-                add_turn(
-                    "candidate",
-                    "Yes, that is accurate — I can go into more detail in the interview.",
-                )
+                add_turn("candidate", _FOLLOW_UP_REPLIES[answer_seed % len(_FOLLOW_UP_REPLIES)])
                 cursor += rng.randint(8, 20)
 
             lowered = f"{question_text} {answer}".lower()
@@ -1011,8 +1119,7 @@ def get_call_adapter() -> CallEngineAdapter:
             problems = adapter.configuration_problems()
             if problems:
                 raise EngineUnavailable(
-                    "CALL_PROVIDER=dograh, but the provider is not ready: "
-                    + "; ".join(problems),
+                    "CALL_PROVIDER=dograh, but the provider is not ready: " + "; ".join(problems),
                     detail="provider_misconfigured",
                 )
             _adapter_singleton = adapter

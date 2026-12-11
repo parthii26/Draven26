@@ -44,6 +44,7 @@ M2_8B_FILES=(
     tests/test_m2_8b_dependencies.py
     tests/test_m2_8b_regression.py
     tests/test_m2_8b_sarvam_streaming.py
+    tests/test_m2_9_screening_journey.py
 )
 
 ONLY="${1:-}"

@@ -24,6 +24,7 @@ import {
   permissionLabel,
   permissionTone,
   statusTone,
+  titleCase,
 } from "@/lib/format";
 import { ToastRegion } from "@/components/ui";
 import type { CandidateDetail, Job, PermissionStatus } from "@/lib/types";
@@ -62,6 +63,10 @@ export default function CandidateDetailPage() {
   const [error, setError] = useState<string | null>(null);
 
   const [selectedJobId, setSelectedJobId] = useState<string>("");
+  //: Which application to screen for. Null until the data loads, then defaulted
+  //: to the newest — but only as a *visible* default the operator can change,
+  //: never as a silent pick.
+  const [selectedApplicationId, setSelectedApplicationId] = useState<number | null>(null);
   const [linking, setLinking] = useState(false);
   const [linkError, setLinkError] = useState<string | null>(null);
   const [actionMessage, setActionMessage] = useState<string | null>(null);
@@ -79,6 +84,11 @@ export default function CandidateDetailPage() {
       .then(([candidateData, jobPage]) => {
         setCandidate(candidateData);
         setJobs(jobPage.items);
+        // Default the vacancy selector to the newest application, matching the
+        // backend's ordering, but keep it a changeable selection.
+        setSelectedApplicationId((current) =>
+          current ?? candidateData.applications[0]?.id ?? null,
+        );
       })
       .catch((err: unknown) =>
         setError(err instanceof ApiError ? err.message : "Failed to load the candidate."),
@@ -531,13 +541,46 @@ export default function CandidateDetailPage() {
                     configured per vacancy.
                   </p>
                 ) : candidate.can_be_called ? (
-                  <Link
-                    href={`/calls/new?applicationId=${candidate.applications[0].id}`}
-                    className="btn btn-primary btn-lg"
-                    style={{ width: "100%" }}
-                  >
-                    <IconPhone size={16} /> Open call console
-                  </Link>
+                  <>
+                    {/* The vacancy must be chosen explicitly. This screen used to
+                        send the operator to `applications[0]`, which the backend
+                        orders by `created_at desc` — so it silently picked the
+                        *most recent* application and screened the candidate
+                        against whichever vacancy they had applied to last. */}
+                    <div className="field">
+                      <label className="label" htmlFor="vacancy-select">
+                        Screen for which vacancy?
+                      </label>
+                      <select
+                        id="vacancy-select"
+                        className="select"
+                        value={selectedApplicationId ?? ""}
+                        onChange={(event) =>
+                          setSelectedApplicationId(Number(event.target.value))
+                        }
+                      >
+                        {candidate.applications.map((application) => (
+                          <option key={application.id} value={application.id}>
+                            {application.job_title ?? `Job #${application.job_id}`} ·{" "}
+                            {titleCase(application.recruitment_status)}
+                          </option>
+                        ))}
+                      </select>
+                      <p className="hint">
+                        {candidate.applications.length} application
+                        {candidate.applications.length === 1 ? "" : "s"} on record. The
+                        questions come from the vacancy you pick here.
+                      </p>
+                    </div>
+                    <Link
+                      href={`/calls/new?applicationId=${selectedApplicationId}`}
+                      className="btn btn-primary btn-lg"
+                      style={{ width: "100%" }}
+                      aria-disabled={selectedApplicationId === null}
+                    >
+                      <IconPhone size={16} /> Open call console
+                    </Link>
+                  </>
                 ) : (
                   <button type="button" className="btn btn-lg" style={{ width: "100%" }} disabled>
                     Calling blocked

@@ -89,15 +89,16 @@ def test_disclosure_is_the_first_agent_turn(client, ready_application):
     payload = client.get(f"/api/calls/{call['id']}/transcript").json()
 
     agent_turns = [t for t in payload["turns"] if t["speaker"] == "ai_agent"]
-    first = agent_turns[0]["text"].lower()
+    # The opening is now two agent turns: the greeting ("am I speaking with X?")
+    # and the disclosure. Reading them together is what the candidate hears
+    # before answering anything, so the assertions are on the union - and the
+    # disclosure is bounded to the first two turns, not deferred into the call.
+    opening = " ".join(t["text"].lower() for t in agent_turns[:2])
 
-    # The disclosure must name the AI nature of the call *before* any question.
-    # The M1 wording ("AI screening assistant") was replaced by the approved M2
-    # script, so the assertion is on the properties that must hold rather than on
-    # a sentence that no longer exists.
-    assert "ai assistant" in first or "artificial intelligence" in first
-    assert "not a person" in first
-    assert "stop" in first
+    assert "am i speaking with" in opening
+    assert "ai recruitment assistant" in opening or "artificial intelligence" in opening
+    assert "not a person" in opening
+    assert "stop" in opening
     assert call["ai_disclosure_status"] == "disclosed"
 
 

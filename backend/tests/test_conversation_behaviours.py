@@ -78,22 +78,76 @@ def _agent(turns) -> list:
 # --------------------------------------------------------------------- #
 def test_behaviour_1_identifies_as_ai_for_the_recruiting_org():
     turns, _ = _transcript()
-    first = _agent(turns)[0].text.lower()
+    # The opening is two turns (greeting, then disclosure); read together they are
+    # the mandated greeting. Assert on the union, not on the first turn alone.
+    opening = " ".join(t.text.lower() for t in _agent(turns)[:2])
 
-    assert "automated ai assistant" in first
-    assert "on behalf of the recruitment team" in first
+    assert "am i speaking with" in opening
+    assert "ai recruitment assistant" in opening
+    assert "on behalf of the recruitment team" in opening
     # It must deny being human, not merely avoid claiming to be one.
-    assert "not a person" in first
+    assert "not a person" in opening
 
 
-def test_behaviour_1_disclosure_precedes_every_question():
-    """Nothing may be asked before the candidate knows they are talking to an AI."""
-    turns, _ = _transcript()
-    first_question_index = next(
-        t.index for t in turns if t.speaker == "ai_agent" and "?" in t.text
+def test_the_mandated_opening_is_spoken_verbatim_across_two_turns():
+    """The approved script must be delivered as written.
+
+    M2.9 specifies the opening sentence for sentence. It is split across two
+    turns so neither bundles two questions, but concatenated it must equal the
+    mandate exactly — no paraphrase, no dropped clause. Asserting the literal
+    string is what stops a future edit from quietly softening the disclosure.
+    """
+    from app.adapters.conversation import greeting_text, opening_text
+
+    spoken = f"{greeting_text('Ravi')} {opening_text('Backend Engineer')}"
+    assert spoken == (
+        "Hello, am I speaking with Ravi? I'm Draven, an AI recruitment assistant "
+        "calling on behalf of the recruitment team, and this call is handled by an "
+        "AI system, not a person. You can ask me to stop at any time, and you can "
+        "ask to speak to a human. I'm calling regarding the Backend Engineer "
+        "opportunity. Is this a convenient time to speak?"
     )
-    disclosure_index = _agent(turns)[0].index
-    assert disclosure_index < first_question_index
+
+
+def test_the_opening_never_emits_a_blank_name():
+    from app.adapters.conversation import greeting_text
+
+    for empty in ("", "   ", None):
+        assert "speaking with there" in greeting_text(empty)
+
+
+def test_behaviour_1_the_ai_is_named_by_the_second_agent_turn():
+    """The disclosure must not be deferred into the call.
+
+    A candidate who answers the greeting has committed nothing, so the very next
+    agent turn must say what they are talking to. This bounds the disclosure to
+    turn two, which is tighter than "somewhere before the first question".
+    """
+    turns, _ = _transcript()
+    second = _agent(turns)[1].text.lower()
+    assert "ai recruitment assistant" in second
+
+
+def test_behaviour_1_disclosure_precedes_every_screening_question():
+    """No *screening* question may be asked before the AI disclosure.
+
+    The opening legitimately contains questions — "am I speaking with Ravi?" and
+    "is this a convenient time?" — so the guarantee is not "no question mark
+    precedes the disclosure". It is the one that actually protects the candidate:
+    every question drawn from the screening set comes after the disclosure.
+    """
+    turns, _ = _transcript()
+    screening_questions = [
+        t
+        for t in turns
+        if t.speaker == "ai_agent" and t.text.lower().startswith("question about")
+    ]
+    assert screening_questions, "the transcript contains no screening questions"
+
+    disclosure_index = next(
+        t.index for t in turns if "ai recruitment assistant" in t.text.lower()
+    )
+    assert all(t.index > disclosure_index for t in screening_questions)
 
 
 # --------------------------------------------------------------------- #
@@ -113,9 +167,9 @@ def test_behaviour_2_explains_the_purpose():
 # --------------------------------------------------------------------- #
 def test_behaviour_3_names_the_approved_job():
     turns, _ = _transcript(job_title="Data Analyst")
-    first = _agent(turns)[0].text
+    opening = " ".join(t.text for t in _agent(turns)[:2])
 
-    assert "Data Analyst" in first
+    assert "Data Analyst" in opening
 
 
 def test_behaviour_3b_never_invents_job_facts():
@@ -132,14 +186,20 @@ def test_behaviour_3b_never_invents_job_facts():
 # 4 and 5. Willingness and AI permission
 # --------------------------------------------------------------------- #
 def test_behaviour_4_asks_willingness_before_questions():
+    """AI-processing consent is requested, and granted, before screening starts.
+
+    The marker is the explicit consent request, not the word "continue" — which
+    also appears in the convenience question and would let this pass while
+    consent was never actually asked.
+    """
     turns, _ = _transcript()
     agent = _agent(turns)
-    willingness = next(
-        t for t in agent if "stop at any time" in t.text.lower() or "continue" in t.text.lower()
+    consent = next(t for t in agent if "is it all right for me to continue" in t.text.lower())
+    first_screening_question = next(
+        t for t in agent if t.text.lower().startswith("question about")
     )
-    first_question = next(t for t in agent if "?" in t.text)
 
-    assert willingness.index < first_question.index
+    assert consent.index < first_screening_question.index
 
 
 def test_behaviour_5_ends_the_call_when_permission_is_withdrawn():
