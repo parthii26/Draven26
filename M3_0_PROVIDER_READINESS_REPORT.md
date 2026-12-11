@@ -365,7 +365,11 @@ Ordered by whether they can be closed by engineering or need the outside world.
    neither is authorised in this milestone.
 2. **Vobiz lawful use (hard, §8).** All six questions unresolved.
 3. **India eligibility, media anchoring, consent-to-contact, human approval**
-   (the four gate items still `UNVERIFIED`).
+   (four of the **five** gate items still `UNVERIFIED` — this line originally
+   said "the four gate items", undercounting the gate set by one. Call
+   termination is the fifth; see `M3_0_1_SECURITY_CONSENT_CLOSURE_REPORT.md` §4,
+   where the count is now derived from `evaluate_activation()` and checked
+   against the report by a test).
 4. **Disclosure contract.** No workflow has been built to emit the disclosure
    signal into a field the source returns, so every call currently resolves to
    `UNKNOWN`.

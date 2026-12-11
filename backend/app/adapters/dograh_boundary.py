@@ -170,6 +170,11 @@ _DISPOSITION_MAP: Mapping[str, CallOutcome] = {
     "failed": CallOutcome.FAILED,
     "cancelled": CallOutcome.CANCELLED,
     "ai_processing_withdrawn": CallOutcome.AI_PROCESSING_WITHDRAWN,
+    # M3.0.1. Without this entry a wrong-person call mapped to PARTIAL_SCREENING,
+    # which is the wrong record in two ways: it claims screening was attempted
+    # (it never started), and it loses the reason the call ended, so an HR reader
+    # could not tell a wrong number from an incomplete screening.
+    "wrong_person": CallOutcome.WRONG_PERSON,
 }
 
 #: Disposition used when the provider reports something Draven does not know.

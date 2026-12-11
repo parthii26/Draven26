@@ -52,6 +52,17 @@ M2_8B_FILES=(
     tests/test_m3_0_credential_at_rest.py
     tests/test_m3_0_failure_fallback.py
     tests/test_m3_0_consent_integrity.py
+    # M3.0.1 — key-file protection, disclosure contract, consent gate, gates.
+    app/security/keyfile.py
+    app/adapters/consent_gate.py
+    app/adapters/readiness_gates.py
+    app/services/disclosures.py
+    app/services/call_lifecycle.py
+    tests/test_m3_0_1_keyfile_protection.py
+    tests/test_m3_0_1_disclosure_contract.py
+    tests/test_m3_0_1_consent_paths.py
+    tests/test_m3_0_1_consent_gate.py
+    tests/test_m3_0_1_readiness_gates.py
 )
 
 ONLY="${1:-}"

@@ -187,10 +187,58 @@ class CallOut(ORMModel):
     corrected_answer_count: int = 0
 
 
+class DisclosureSequence(BaseModel):
+    """Which of the five mandated stages were actually reached.
+
+    Reported as observed rather than as required: ``identity_confirmed`` is
+    ``None`` when stage 3 was never reached, which is different from ``False``
+    (reached, and the person was not the candidate).
+    """
+
+    identity_disclosed: bool = False
+    processing_permission_asked: bool = False
+    identity_confirmed: Optional[bool] = None
+    vacancy_disclosed: bool = False
+    screening_started: bool = False
+
+
+class DisclosureRecording(BaseModel):
+    """Recording state at the time of the call.
+
+    ``available`` is always False in this build. ``permission_inferred_from_ai``
+    is reported so a reviewer can see the forbidden inference was not made,
+    rather than having to trust that nobody wrote it.
+    """
+
+    available: bool = False
+    status: str = "disabled"
+    permission_inferred_from_ai: bool = False
+
+
+class CallDisclosureOut(BaseModel):
+    """The versioned M3.0.1 disclosure and consent record, read-only.
+
+    ``None`` on the call detail when a call predates this record — an absent
+    record is reported as absent, never synthesised.
+    """
+
+    disclosure_version: str
+    script_version: str
+    provider: str
+    ai_identity: dict
+    ai_processing_permission: dict
+    sequence: DisclosureSequence
+    recording: DisclosureRecording
+    is_real_consent: bool = False
+    captured_at: Optional[str] = None
+
+
 class CallDetail(CallOut):
     transcript_turns: List[TranscriptTurn] = Field(default_factory=list)
     answers: List[ScreeningAnswerOut] = Field(default_factory=list)
     can_start_another_call: bool = False
+    #: Read-only. There is no endpoint that accepts one of these back.
+    disclosure: Optional[CallDisclosureOut] = None
 
 
 class CallStartResponse(BaseModel):

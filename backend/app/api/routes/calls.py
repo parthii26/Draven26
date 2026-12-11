@@ -144,6 +144,14 @@ def _detail(db: Session, call_id: int) -> dict:
     else:
         data["can_start_another_call"] = False
 
+    # Read-only disclosure record. ``None`` when the call predates M3.0.1 rather
+    # than a synthesised default, because a fabricated record would assert a
+    # consent event nobody observed.
+    from app.services import disclosures as disclosure_service
+
+    record = disclosure_service.disclosure_for(db, call_id)
+    data["disclosure"] = disclosure_service.serialise_disclosure(record)
+
     return data
 
 

@@ -22,6 +22,22 @@ Guarantees
 4. **Explicit reasons.** A refused transition raises :class:`InvalidTransition`
    carrying the current state, the requested state and why, which the reconciler
    turns into an audit event rather than a 500.
+
+States not yet observed
+-----------------------
+This table was written against five states that no real execution has produced:
+``dialling`` beyond a simulated run, ``connected``, ``in_progress``, ``no_answer``
+and ``failed``. They are defined because the provider contracts name them and the
+reconciler must know what to do if one arrives, but the mock complete in one pass
+and never passes through the intermediate connected states.
+
+M3.0.1 adds disclosure to this picture *without* changing it: the record is derived
+at reconciliation from a finished transcript, so it is written once at the end and
+never transitions. That is adequate for a simulated workflow and is **not** adequate
+for a live one, where the disclosure must be persisted at the moment consent is
+given — if the process dies mid-call, a record derived only at the end is lost. This
+is recorded as an open item in ``M3_0_1_SECURITY_CONSENT_CLOSURE_REPORT.md`` rather
+than fixed here, because the live path it protects is blocked.
 """
 
 from __future__ import annotations
@@ -119,10 +135,10 @@ def decide(current: object, requested: CallStatus | str) -> TransitionDecision:
         # implies a conversation happened, so a never-dialled call can reach
         # neither. ``failed`` is deliberately *not* restricted — an unreachable
         # provider must still be able to fail a queued call eventually.
-        if (
-            current_status in PRECONNECT_CALL_STATUSES
-            and requested_status in {CallStatus.COMPLETED, CallStatus.INCOMPLETE}
-        ):
+        if current_status in PRECONNECT_CALL_STATUSES and requested_status in {
+            CallStatus.COMPLETED,
+            CallStatus.INCOMPLETE,
+        }:
             return TransitionDecision(
                 allowed=False,
                 changed=False,
@@ -131,9 +147,7 @@ def decide(current: object, requested: CallStatus | str) -> TransitionDecision:
                     f"reach '{requested_status.value}'."
                 ),
             )
-        return TransitionDecision(
-            allowed=True, changed=True, reason="Moving to a terminal state."
-        )
+        return TransitionDecision(allowed=True, changed=True, reason="Moving to a terminal state.")
 
     if requested_status.rank <= current_status.rank:
         return TransitionDecision(

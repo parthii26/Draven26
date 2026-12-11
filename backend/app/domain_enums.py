@@ -693,3 +693,124 @@ _RECONCILIATION_LABELS = {
     ReconciliationState.CONFIRMED: "Confirmed against provider",
     ReconciliationState.FAILED: "Reconciliation failed",
 }
+
+
+# ===================================================================== #
+# Disclosure contract (M3.0.1)
+# ===================================================================== #
+class ConsentCaptureMethod(StrEnum):
+    """How the candidate's processing consent was captured.
+
+    The distinction is load-bearing, not cosmetic. ``SPOKEN`` means an engine
+    listened and reported a grant; ``DTMF`` means a keypress on a fixed prompt;
+    ``TEST_DOUBLE`` means this was simulated. Storing which one applies prevents a
+    simulated grant being read as a real one — the failure mode the whole M3.0.1
+    consent contract exists to rule out.
+    """
+
+    #: Spoken on the call and reported by the engine. What the mock models, and
+    #: what a real Dograh call would produce.
+    SPOKEN = "spoken"
+    #: A keypress on a fixed non-LLM prompt. Requires the external gate that does
+    #: not exist yet; no code path can produce this today.
+    DTMF = "dtmf"
+    #: Simulated. Never evidence that a real candidate was asked anything.
+    TEST_DOUBLE = "test_double"
+
+    @property
+    def label(self) -> str:
+        return _CAPTURE_METHOD_LABELS[self]
+
+    @property
+    def is_real(self) -> bool:
+        """Whether this method could reflect a real candidate's decision.
+
+        ``TEST_DOUBLE`` is excluded on purpose: it exists so the mock can record
+        that a grant was simulated, and nothing may aggregate it as real consent.
+        """
+        return self is not ConsentCaptureMethod.TEST_DOUBLE
+
+
+_CAPTURE_METHOD_LABELS = {
+    ConsentCaptureMethod.SPOKEN: "Spoken on the call",
+    ConsentCaptureMethod.DTMF: "Keypress on a fixed prompt",
+    ConsentCaptureMethod.TEST_DOUBLE: "Simulated (test double)",
+}
+
+
+class ProcessingConsentOutcome(StrEnum):
+    """What the candidate decided about AI processing.
+
+    Superset of the disclosure statuses, because consent has terminal states that
+    are not disclosure states: a call can time out before anyone says anything, or
+    reach the wrong person. Both must be recordable, and neither is a refusal —
+    collapsing them into "not declined" would lose the reason the call ended.
+    """
+
+    #: Reached the candidate; they granted permission.
+    GRANTED = "granted"
+    #: Reached the candidate; they declined. Terminal.
+    DECLINED = "declined"
+    #: Permission was granted earlier and withdrawn mid-call. Terminal.
+    WITHDRAWN = "withdrawn"
+    #: Identity confirmed as someone other than the candidate. Terminal, and
+    #: distinct from a refusal: nobody refused anything.
+    WRONG_PERSON = "wrong_person"
+    #: No answer to the permission request within the bounded window. Terminal.
+    TIMED_OUT = "timed_out"
+    #: Never asked — the call did not connect, or ended before stage 2.
+    NOT_ASKED = "not_asked"
+    #: Asked, but no interpretable answer. Treated as *not* consent.
+    UNKNOWN = "unknown"
+
+    @property
+    def label(self) -> str:
+        return _CONSENT_OUTCOME_LABELS[self]
+
+    @property
+    def is_permission(self) -> bool:
+        """Whether this outcome permits screening to proceed.
+
+        Only an explicit grant. Every other value — including ``UNKNOWN`` and
+        ``NOT_ASKED`` — is not permission, which is the fail-closed direction.
+        """
+        return self is ProcessingConsentOutcome.GRANTED
+
+    @property
+    def is_terminal_refusal(self) -> bool:
+        """Whether the call must end without screening.
+
+        ``NOT_ASKED`` is excluded: it is an absence of a decision, not a decision
+        to refuse, and treating it as a refusal would misreport an unanswered call.
+        """
+        return self in _REFUSAL_OUTCOMES
+
+    @property
+    def permits_vacancy_disclosure(self) -> bool:
+        """Whether the vacancy may be named.
+
+        Only after a grant. This is the ordering rule from M3.0 §3 expressed as a
+        property of the outcome, so it cannot be applied inconsistently at a call
+        site: a ``WRONG_PERSON`` outcome must never disclose the role.
+        """
+        return self is ProcessingConsentOutcome.GRANTED
+
+
+_CONSENT_OUTCOME_LABELS = {
+    ProcessingConsentOutcome.GRANTED: "AI processing permission granted",
+    ProcessingConsentOutcome.DECLINED: "AI processing permission declined",
+    ProcessingConsentOutcome.WITHDRAWN: "AI processing permission withdrawn",
+    ProcessingConsentOutcome.WRONG_PERSON: "Wrong person reached",
+    ProcessingConsentOutcome.TIMED_OUT: "No response to the permission request",
+    ProcessingConsentOutcome.NOT_ASKED: "Permission not requested",
+    ProcessingConsentOutcome.UNKNOWN: "Consent outcome unknown",
+}
+
+_REFUSAL_OUTCOMES: frozenset[ProcessingConsentOutcome] = frozenset(
+    {
+        ProcessingConsentOutcome.DECLINED,
+        ProcessingConsentOutcome.WITHDRAWN,
+        ProcessingConsentOutcome.WRONG_PERSON,
+        ProcessingConsentOutcome.TIMED_OUT,
+    }
+)

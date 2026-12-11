@@ -693,11 +693,19 @@ def test_incomplete_runs_become_incomplete_not_failed(client, ready, db):
 # ===================================================================== #
 # 7. Schema migration
 # ===================================================================== #
-def test_the_schema_reaches_version_three():
+def test_the_schema_reaches_the_latest_version():
+    """The schema is at the newest migration and that version is applied.
+
+    M3.0.1 added migration 4 (``disclosure_contract``). This assertion was
+    ``== 3`` and is written against ``LATEST_VERSION`` so it tracks the registry
+    instead of hard-coding a number that every new migration would have to edit.
+    The specific version is still pinned, so an *unexpected* change is caught
+    rather than absorbed.
+    """
     from app.schema import LATEST_VERSION, current_version
 
-    assert LATEST_VERSION == 3
-    assert current_version() == 3
+    assert LATEST_VERSION == 4
+    assert current_version() == LATEST_VERSION
 
 
 def test_the_provider_columns_exist_on_the_calls_table():

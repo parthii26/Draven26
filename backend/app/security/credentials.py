@@ -44,13 +44,13 @@ credentials out of logs, API responses and exception messages — which is what
 from __future__ import annotations
 
 import os
-import stat
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Optional
 
 from cryptography.fernet import Fernet, InvalidToken
 
+from app.security import keyfile
 from app.utils.redaction import redact_value
 
 #: Environment variable naming the key file. Deliberately *not* the key itself:
@@ -66,9 +66,6 @@ TOKEN_PREFIX = "draven-fernet-v1:"
 
 #: ``Fernet`` keys are 32 url-safe-base64-encoded bytes.
 _FERNET_KEY_BYTES = 44
-
-#: Permission bits that must not be set on a key file: any group or world bit.
-_FORBIDDEN_MODE_BITS = stat.S_IRWXG | stat.S_IRWXO
 
 
 class CredentialStoreError(RuntimeError):
@@ -99,6 +96,11 @@ class CredentialKeyStatus:
     acceptable: bool
     detail: str
     path: Optional[str] = None
+    #: Which platform mechanism established protection, and whether it was
+    #: confirmed by reading it back. Reported so a Windows deployment cannot
+    #: appear protected when only a mode bit was set.
+    protection_mechanism: Optional[str] = None
+    protection_verified: bool = False
 
     def to_report(self) -> dict[str, object]:
         """A JSON-able summary with no key material.
@@ -112,6 +114,8 @@ class CredentialKeyStatus:
             "detail": self.detail,
             "key_path": self.path,
             "key_path_env": KEY_PATH_ENV,
+            "protection_mechanism": self.protection_mechanism,
+            "protection_verified": self.protection_verified,
         }
 
 
@@ -132,23 +136,22 @@ def load_key(environ: Optional[dict[str, str]] = None) -> bytes:
         )
 
     path = Path(raw_path)
-    try:
-        mode = path.stat().st_mode
-    except OSError as exc:
-        # Deliberately not ``str(exc)`` verbatim: an OSError from stat is safe,
-        # but formatting it through the same message keeps this branch uniform
-        # with the others and avoids a future edit interpolating the file body.
-        raise CredentialStoreError(
-            f"the credential key file named by {KEY_PATH_ENV} could not be read "
-            f"({type(exc).__name__})."
-        ) from None
 
-    if mode & _FORBIDDEN_MODE_BITS:
-        raise CredentialStoreError(
-            "the credential key file is readable by group or others "
-            f"(mode {stat.S_IMODE(mode):04o}). Refusing a key that any local "
-            "account could use; chmod 600 it."
-        )
+    # Platform-specific protection, verified rather than assumed.
+    #
+    # This replaced a plain ``st_mode`` check. On Windows that check was worse
+    # than useless: CPython reports a synthetic mode there, so a key file that
+    # was in fact readable by every local account would have passed. The
+    # platform dispatch lives in ``app.security.keyfile`` and fails closed on an
+    # unrecognised platform.
+    try:
+        protection = keyfile.verify_key_file(str(path))
+        protection.raise_if_unprotected(str(path))
+    except keyfile.KeyFileProtectionError as exc:
+        # Re-raised as CredentialStoreError so that every failure in this module
+        # is one exception type a caller can handle, and so a `ValueError`-based
+        # configuration handler cannot swallow a protection failure.
+        raise CredentialStoreError(str(exc)) from None
 
     try:
         key = path.read_bytes().strip()
@@ -180,11 +183,70 @@ def load_key(environ: Optional[dict[str, str]] = None) -> bytes:
 def generate_key() -> bytes:
     """A fresh key. The only way a key should ever be created.
 
-    Returned to the caller to write to a 0600 file; this module never writes it to
-    disk itself, so it cannot accidentally create a key file with the wrong
-    permissions or inside the repository.
+    Returned to the caller; this module does not write it to disk, so it cannot
+    accidentally create a key file with the wrong permissions or inside the
+    repository. Use :func:`provision_key_file` to persist one, which applies and
+    verifies platform protection rather than relying on the caller.
     """
     return Fernet.generate_key()
+
+
+def provision_key_file(
+    path: str,
+    *,
+    environ: Optional[dict[str, str]] = None,
+    key: Optional[bytes] = None,
+) -> CredentialKeyStatus:
+    """Write a key to ``path`` and apply verified platform protection.
+
+    The order matters and is the whole point of this helper: create the file with
+    restrictive permissions *first*, write the key, then verify the resulting
+    protection by reading it back. Creating then chmod leaves a window in which
+    the file exists with default permissions, and on a shared machine that window
+    is when it gets read.
+
+    An existing key file is left alone rather than overwritten: replacing a key
+    would silently render every stored credential undecryptable. Revocation and
+    replacement go through ``CredentialCipher.rotate`` instead.
+
+    Returns the verified status, which is also what ``key_status`` will report
+    afterwards.
+    """
+    target = Path(path)
+    if target.exists():
+        raise CredentialStoreError(
+            "a credential key file already exists at that path. Refusing to "
+            "overwrite it: every credential encrypted with the current key would "
+            "become undecryptable. Rotate the cipher instead."
+        )
+    material = generate_key() if key is None else key
+
+    # ``os.open`` with 0600 so the file is never briefly world-readable, then
+    # ``os.fdopen`` so the mode is bound to the inode actually written rather than
+    # to a path that could be re-pointed between the two calls.
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+    try:
+        descriptor = os.open(path, flags, 0o600)
+    except OSError as exc:
+        raise CredentialStoreError(
+            f"the credential key file could not be created ({type(exc).__name__})."
+        ) from None
+    try:
+        with os.fdopen(descriptor, "wb") as handle:
+            handle.write(material)
+    except OSError as exc:
+        raise CredentialStoreError(
+            f"the credential key file could not be written ({type(exc).__name__})."
+        ) from None
+
+    # Apply and *verify*. On Windows the mode above means nothing, so this is
+    # where the real restriction is established.
+    protection = keyfile.protect_key_file(path)
+    protection.raise_if_unprotected(path)
+
+    env = os.environ if environ is None else environ
+    env[KEY_PATH_ENV] = path
+    return key_status(env)
 
 
 def key_status(environ: Optional[dict[str, str]] = None) -> CredentialKeyStatus:
@@ -204,6 +266,7 @@ def key_status(environ: Optional[dict[str, str]] = None) -> CredentialKeyStatus:
                 "until a key file exists; storage fails closed."
             ),
         )
+    mechanism = keyfile.current_mechanism()
     try:
         load_key(env)
     except CredentialStoreError as exc:
@@ -212,12 +275,19 @@ def key_status(environ: Optional[dict[str, str]] = None) -> CredentialKeyStatus:
             acceptable=False,
             detail=str(exc),
             path=path,
+            protection_mechanism=mechanism,
+            protection_verified=False,
         )
+    # ``load_key`` succeeded, which means it verified protection. Report which
+    # mechanism did so, because "acceptable: true" alone would not distinguish a
+    # real NTFS DACL from a mode bit that means nothing on Windows.
     return CredentialKeyStatus(
         configured=True,
         acceptable=True,
         detail="A valid credential-encryption key is configured.",
         path=path,
+        protection_mechanism=mechanism,
+        protection_verified=True,
     )
 
 
@@ -326,5 +396,6 @@ __all__ = [
     "generate_key",
     "key_status",
     "load_key",
+    "provision_key_file",
     "redacted_view",
 ]

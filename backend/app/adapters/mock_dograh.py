@@ -372,7 +372,15 @@ def build_documented_payload(
     # boundary treats their absence as UNKNOWN (disclosure) and "no withdrawal
     # reported" (consent). The signal is only emitted when the simulated engine
     # positively knows the answer, modelled on what a real workflow would prove.
-    if run.ai_disclosure_status.is_proven:
+    # ``DECLINED`` is not a *proven* disclosure for gating purposes — a declined
+    # candidate is never screened — but it is a positive, observed fact about what
+    # the candidate was told, so it is reported. Without this the disclosure record
+    # for a refusal would read ``unknown`` while the transcript plainly contains the
+    # disclosure, which is the same "unobserved assertion" problem in reverse: the
+    # record would deny an event that demonstrably happened.
+    if run.ai_disclosure_status.is_proven or (
+        run.ai_disclosure_status is AiDisclosureStatus.DECLINED
+    ):
         gathered["ai_disclosure_status"] = run.ai_disclosure_status.value
         # M2.7: a workflow that can prove disclosure also asks for permission to
         # process the answers, and a granted permission is what a compliant
@@ -581,10 +589,178 @@ def force_withdrawal(external_call_id: str, *, outcome: str = "ai_processing_wit
     if run is None:
         return False
     run.ai_permission_withdrawn = True
-    run.outcome = CallOutcome(outcome)
+    run.outcome = (
+        CallOutcome.SCREENING_COMPLETED if outcome == "completed" else CallOutcome(outcome)
+    )
     run.status = CallStatus.COMPLETED
     run.answers = []
     _refresh_payload(run)
+    return True
+
+
+#: The conversation the simulated engine produces for a forced terminal branch.
+#:
+#: ``force_outcome`` needs *consistent* turns as well as a changed outcome: the
+#: disclosure record is derived from the transcript, so a run whose outcome says
+#: "wrong person" while its turns still contain stage 4 would be a run that could
+#: never occur and would rightly fail the consent contract. Each entry here is the
+#: turn list a real call would have produced for that outcome.
+#: The screening question used by the forced "completed" branch. Deliberately a
+#: placeholder rather than the job's real question text, which the simulated
+#: payload does not carry — only field keys are transmitted.
+_FORCED_SCREENING_QUESTION = (
+    "How many years of total professional experience do you have?"
+)
+
+_FORCED_CONVERSATIONS: dict[str, dict] = {
+    "completed": {
+        # Through stage 4 and into screening, so the full five-stage order is
+        # present. The screening questions themselves are appended by the run's own
+        # question list, exactly as a natural call would produce them.
+        "turns": [
+            ("system", "Simulated call connected. No real telephone line is in use."),
+            ("ai_agent", None),  # stage 1
+            ("candidate", "Yes, this is a reasonable time."),
+            ("ai_agent", None),  # stage 2
+            ("candidate", "Yes, that is fine, please continue."),
+            ("ai_agent", None),  # stage 3
+            ("candidate", None),  # identity confirmation, filled with the name
+            ("ai_agent", None),  # stage 4
+            ("candidate", "Yes, happy to start. Please go ahead."),
+            # One screening exchange, so ``screening_started`` is evidenced by the
+            # transcript rather than inferred from an answer row alone. A real
+            # completed call always contains at least one question.
+            ("ai_agent", _FORCED_SCREENING_QUESTION),
+            ("candidate", "I have around six years of total experience."),
+        ],
+        "disclosure": AiDisclosureStatus.DISCLOSED,
+        "answers": [("total_experience", "I have around six years of total experience.")],
+    },
+    "ai_processing_withdrawn": {
+        "turns": [
+            ("system", "Simulated call connected. No real telephone line is in use."),
+            ("ai_agent", None),  # stage 1, filled in below
+            ("candidate", "Yes, this is a reasonable time."),
+            ("ai_agent", None),  # stage 2
+            ("candidate", "Actually no, I would rather not do this with an AI. Please stop."),
+            ("ai_agent", STAGE2_DECLINED),
+            (
+                "system",
+                "Call ended: AI-processing permission was declined before any "
+                "screening question was asked. No answers were collected.",
+            ),
+        ],
+        "disclosure": AiDisclosureStatus.DECLINED,
+    },
+    "wrong_person": {
+        "turns": [
+            ("system", "Simulated call connected. No real telephone line is in use."),
+            ("ai_agent", None),
+            ("candidate", "Yes, go ahead."),
+            ("ai_agent", None),
+            ("candidate", "Yes, that is fine, please continue."),
+            ("ai_agent", None),  # stage 3, filled in with the candidate's name
+            ("candidate", "No, there is nobody here by that name. Who is this?"),
+            ("ai_agent", STAGE3_WRONG_PERSON),
+            (
+                "system",
+                "Call ended: the person reached was not the candidate. No vacancy "
+                "or screening information was disclosed.",
+            ),
+        ],
+        "disclosure": AiDisclosureStatus.DISCLOSED,
+    },
+}
+
+
+def force_outcome(external_call_id: str, outcome: str, *, candidate_first_name: str = "") -> bool:
+    """Make a simulated run report a specific terminal branch, with matching turns.
+
+    The seeded minority that declines or reaches a wrong person is *deterministic
+    but not addressable*: the seed hashes the database-assigned call id, so a test
+    cannot choose a phone number that produces a given branch. A test about the
+    refusal path would otherwise have to scan seeds, which is slow and flaky.
+
+    This sets both the outcome **and** the conversation, because the two must
+    agree. Changing only the outcome would leave turns that contradict it, and the
+    disclosure record — which is derived from the turns — would then be derived
+    from a transcript that never happened.
+
+    Supported outcomes: ``ai_processing_withdrawn`` (stage-2 refusal) and
+    ``wrong_person`` (stage-3 identity failure). Anything else is refused rather
+    than silently accepted.
+    """
+    from app.domain_enums import CallOutcome, CallStatus
+
+    conversation = _FORCED_CONVERSATIONS.get(outcome)
+    if conversation is None:
+        raise ValueError(
+            f"force_outcome supports only {sorted(_FORCED_CONVERSATIONS)}; got {outcome!r}"
+        )
+    run = _RUN_STORE.get(external_call_id)
+    if run is None:
+        return False
+
+    # A ``None`` text in the table means "the next mandated stage", consumed in
+    # order: stage 1, then stage 2, then stage 3 for the wrong-person branch. The
+    # ordering is the contract, so it is expressed once rather than per branch.
+    stage4 = stage4_text("the role under discussion")
+    stages = [
+        stage1_text(),
+        stage2_consent_text(),
+        stage3_text(candidate_first_name),
+        stage4,
+    ]
+    rendered: List[EngineTurn] = []
+    cursor = 0.0
+    stage_index = 0
+    for index, (speaker, text) in enumerate(conversation["turns"]):
+        if text is None:
+            if speaker == "candidate":
+                # The confirmation reply: the candidate says their own name.
+                text = f"Yes, {_spoken_name(candidate_first_name)} speaking."
+            else:
+                text = stages[stage_index]
+                stage_index += 1
+        rendered.append(
+            EngineTurn(
+                index=index, speaker=speaker, text=text, at_seconds=round(cursor, 1)
+            )
+        )
+        cursor += 7 if speaker == "ai_agent" else 6
+
+    run.turns = rendered
+    run.answers = [
+        ExtractedAnswer(
+            field_key=field_key,
+            question_text=_FORCED_SCREENING_QUESTION,
+            answer=answer,
+            display_order=position + 1,
+            confidence=None,
+        )
+        for position, (field_key, answer) in enumerate(conversation.get("answers", []))
+    ]
+    # The run was generated with a *different* branch's content, so any extraction
+    # state it carries belongs to a conversation that no longer exists. Clearing
+    # ``gathered_context`` matters as much as clearing ``answers``: the payload is
+    # rebuilt from it, and a leftover extracted value would make the disclosure
+    # record claim screening started on a call that ended before stage 4 — which
+    # the consent contract then (correctly) refuses to store.
+    run.payload["gathered_context"] = {}
+    run.outcome = (
+        CallOutcome.SCREENING_COMPLETED if outcome == "completed" else CallOutcome(outcome)
+    )
+    run.status = CallStatus.COMPLETED
+    run.is_completed = True
+    run.ai_permission_withdrawn = False
+    run.ai_disclosure_status = conversation["disclosure"]
+    _refresh_payload(run)
+    # The transcript is served from its own document, snapshotted at dial time.
+    # Replacing only ``run.turns`` would leave ``fetch_run`` returning the *original*
+    # conversation while the payload reported the forced outcome — the two halves
+    # of the same run disagreeing, which is precisely what the disclosure contract
+    # exists to catch.
+    _TRANSCRIPT_STORE[external_call_id] = [_provider_turn(turn) for turn in rendered]
     return True
 
 
@@ -1222,6 +1398,7 @@ __all__ = [
     "get_call_adapter",
     "reset_adapter_singleton",
     "force_completed",
+    "force_outcome",
     "force_withdrawal",
     "get_mock_run",
     "reset_mock_store",

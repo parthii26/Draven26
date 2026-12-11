@@ -205,6 +205,39 @@ def _migration_002_down(engine: Engine) -> None:
             table.drop(bind=engine, checkfirst=True)
 
 
+def _migration_004_disclosure_contract(engine: Engine) -> None:
+    """Add ``call_disclosures``, the M3.0.1 consent record.
+
+    Additive and idempotent in the established way: ``create_all`` creates the
+    table on both a fresh and an existing database and skips it if present, so
+    re-running (which ``_reconcile_schema`` does on every start-up) is a catalog
+    read.
+
+    No back-fill. Existing calls have no disclosure record, and inventing one
+    would fabricate a consent event that was never observed — precisely the
+    fail-open behaviour the rest of this system refuses. Those calls read as
+    "no disclosure record", which is accurate.
+    """
+    from app.db import Base
+
+    Base.metadata.create_all(bind=engine)
+
+
+def _migration_004_down(engine: Engine) -> None:
+    """Drop the disclosure table.
+
+    Reversible in a way the earlier column migrations are not: this table holds
+    only M3.0.1 rows, so dropping it loses simulated consent records rather than
+    the provenance of real reconciled calls. Kept explicit rather than a no-op so
+    the reversal is honest about what it discards.
+    """
+    from app.db import Base
+
+    table = Base.metadata.tables.get("call_disclosures")
+    if table is not None:
+        table.drop(bind=engine, checkfirst=True)
+
+
 MIGRATIONS: List[Migration] = [
     Migration(1, "initial_schema", _migration_001_initial),
     Migration(2, "async_calls", _migration_002_async_calls, _migration_002_down),
@@ -213,6 +246,12 @@ MIGRATIONS: List[Migration] = [
         "provider_fidelity",
         _migration_003_provider_fidelity,
         _migration_003_down,
+    ),
+    Migration(
+        4,
+        "disclosure_contract",
+        _migration_004_disclosure_contract,
+        _migration_004_down,
     ),
 ]
 

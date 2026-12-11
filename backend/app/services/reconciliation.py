@@ -434,6 +434,11 @@ def reconcile_call(
         call.reconciled_at = _utcnow()
         call.duration_seconds = snapshot.duration_seconds or call.duration_seconds
         call.ai_disclosure_status = AiDisclosureStatus.DECLINED.value
+        # A withdrawal is a terminal consent outcome, so it gets a record too.
+        # The withdrawal path returns before the main apply, so without this the
+        # one outcome that matters most for consent would be the only one with no
+        # disclosure record.
+        _persist_disclosure(db, call, snapshot)
         _apply_application_status(
             db, call, CallOutcome.AI_PROCESSING_WITHDRAWN, actor=actor
         )
@@ -613,6 +618,18 @@ def reconcile_call(
 
     db.flush()
 
+    # ---- Disclosure record (M3.0.1). --------------------------------- #
+    #
+    # Derived from the snapshot that was just applied, so the record describes
+    # what the candidate actually heard rather than what the engine claimed.
+    #
+    # A contract violation is logged and skipped rather than raising: the call has
+    # already been reconciled, and refusing to persist a record must not fail the
+    # reconciliation, which would retry forever against the same snapshot. The
+    # absence of a record is itself the audit signal, and it is louder than a
+    # malformed one.
+    _persist_disclosure(db, call, snapshot)
+
     _apply_application_status(db, call, outcome, actor=actor)
 
     audit.record_audit(
@@ -716,6 +733,69 @@ def _maybe_retrieve_transcript(
     # swaps only the turns. Ingesting the original snapshot would have written an
     # empty transcript while reporting success.
     return replace(snapshot, turns=list(outcome.turns)), outcome
+
+
+def _persist_disclosure(db: Session, call, snapshot: EngineRunSnapshot) -> None:
+    """Write the M3.0.1 disclosure record for a reconciled call.
+
+    Failure is logged, never raised. Reconciliation has already happened by the
+    time this runs; raising would fail an already-applied result and have the
+    reconciler retry the same snapshot indefinitely. A missing record is an honest
+    "we could not record it", and it is audited.
+    """
+    from app.models import Candidate, Job as Vacancy
+    from app.services import disclosures
+
+    candidate = db.get(Candidate, call.candidate_id) if call.candidate_id else None
+    vacancy = db.get(Vacancy, call.application.job_id) if call.application else None
+    first_name = ""
+    if candidate is not None and (candidate.full_name or "").strip():
+        first_name = candidate.full_name.split()[0]
+
+    try:
+        record = disclosures.build_disclosure(
+            db,
+            call,
+            snapshot,
+            candidate_first_name=first_name,
+            job_title=vacancy.title if vacancy is not None else "",
+            # This build only simulates calls, so the capture method is a test
+            # double. Passing SPOKEN here would let a simulated grant read as real.
+            capture_method=disclosures.ConsentCaptureMethod.TEST_DOUBLE,
+            provider=call.call_provider or "mock",
+        )
+    except disclosures.DisclosureContractError as exc:
+        audit.record_audit(
+            db,
+            entity_type="call",
+            entity_id=call.id,
+            action="call.disclosure_contract_violated",
+            change_summary={
+                "reason": {"from": None, "to": "disclosure contract violation"},
+                # The message names the invariant, never candidate speech.
+                "detail": {"from": None, "to": str(exc)[:300]},
+            },
+            entity_label=f"call {call.id}",
+            actor="reconciliation",
+        )
+        db.flush()
+        return
+
+    audit.record_audit(
+        db,
+        entity_type="call",
+        entity_id=call.id,
+        action="call.disclosure_recorded",
+        change_summary={
+            "consent_outcome": {"from": None, "to": record.consent_outcome},
+            "capture_method": {"from": None, "to": record.capture_method},
+            "disclosure_version": {"from": None, "to": record.disclosure_version},
+            "vacancy_disclosed": {"from": None, "to": record.vacancy_disclosed},
+            "screening_started": {"from": None, "to": record.screening_started},
+        },
+        entity_label=f"call {call.id}",
+        actor="reconciliation",
+    )
 
 
 def _redacted_snapshot(snapshot: EngineRunSnapshot) -> Optional[str]:

@@ -45,11 +45,13 @@ from app.domain_enums import (
     CallJobState,
     CallStatus,
     CandidateSource,
+    ConsentCaptureMethod,
     EmploymentType,
     EventProcessingState,
     ExtractionState,
     JobStatus,
     PermissionStatus,
+    ProcessingConsentOutcome,
     ReconciliationState,
     RecordingStatus,
     RecruitmentStatus,
@@ -482,6 +484,17 @@ class Call(TimestampMixin, Base):
         cascade="all, delete-orphan",
         order_by="TranscriptEntry.turn_index",
     )
+    #: The M3.0.1 disclosure and consent record. One per call, deleted with it.
+    #:
+    #: ``uselist=False`` on a ``unique`` foreign key rather than a
+    #: ``one-to-one`` cascade marker: the constraint is on the column, which is
+    #: what actually prevents a second row, so the relationship only has to
+    #: describe the shape.
+    disclosure: Mapped[Optional["CallDisclosure"]] = relationship(
+        back_populates="call",
+        cascade="all, delete-orphan",
+        uselist=False,
+    )
 
     __table_args__ = (
         Index("ix_calls_app_status", "application_id", "call_status"),
@@ -817,3 +830,241 @@ class TranscriptEntry(Base):
 
     def __repr__(self) -> str:  # pragma: no cover
         return f"<TranscriptEntry call={self.call_id} turn={self.turn_index} {self.speaker}>"
+
+# ===================================================================== #
+# Disclosure contract (M3.0.1)
+# ===================================================================== #
+#: The version of the disclosure script and consent contract this build speaks.
+#:
+#: Bumping it is a deliberate act: an HR reviewer reading an old call must be able
+#: to see which wording the candidate actually heard, and a compliance audit needs
+#: to know whether a stored grant was captured under the current obligation or an
+#: earlier one. Storing the version *on the record* rather than reading a constant
+#: at display time is what makes that possible — a constant would silently
+#: re-label every historical call after a wording change.
+DISCLOSURE_VERSION = "draven-disclosure-1.0.0"
+
+#: Bumped whenever stage texts change. Separate from DISCLOSURE_VERSION so a
+#: script change can be tracked without pretending the contract changed.
+DISCLOSURE_SCRIPT_VERSION = "m3.0-stage-4"
+
+
+class CallDisclosure(Base):
+    """The disclosure and consent record for one call — immutable once written.
+
+    Why a separate record rather than columns on ``Call``
+    ----------------------------------------------------
+    ``Call`` already carries a consent snapshot, but it is a *snapshot of the
+    candidate's stored permissions at dial time*. Those columns answer "was this
+    person permitted to be called?" and they are legitimately overwritten as an
+    application progresses. They cannot answer the different question a compliance
+    audit asks: **what exactly was this person told, in what order, and what did
+    they say in reply?**
+
+    Four concrete things the snapshot cannot express, each of which an audit
+    needs:
+
+    1. **Order.** The mandate fixes the sequence — identity disclosure, then
+       processing permission, then identity confirmation, then the vacancy, then
+       screening. Whether that order was followed is a property of a transcript,
+       not of a permission flag.
+    2. **Timing.** When permission was granted, not merely that the candidate had
+       previously consented to being contacted.
+    3. **How.** A spoken grant and a keypress are different evidence with different
+       weight. Recording which one applies is the difference between evidence and
+       an assertion.
+    4. **Recording state at the time.** Recording is disabled, and the record must
+       show it was unavailable *and* that no permission was inferred from the
+       candidate's AI-processing grant.
+
+    One row per call. ``UNIQUE(call_id)`` rather than an append-only log: the
+    consent decision for a call is a single fact, and a second row would create
+    two answers to one question. Corrections go to a new call, not a new row.
+
+    Recording
+    ---------
+    ``recording_available`` is hard False and ``recording_status`` cannot be
+    anything but a disabled state while the build-level switch is off. The
+    ``recording_permission_inferred_from_ai`` column exists purely so that the
+    forbidden inference is *visibly* False: a reviewer can check it rather than
+    having to trust that nobody wrote that code.
+    """
+
+    __tablename__ = "call_disclosures"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    call_id: Mapped[int] = mapped_column(
+        ForeignKey("calls.id", ondelete="CASCADE"),
+        nullable=False,
+        unique=True,
+        index=True,
+    )
+    #: Denormalised so a disclosure can be verified against a candidate even if
+    #: the call row is being read through a different path. Consent is tied to
+    #: both the call and the person; storing both makes the tie checkable.
+    candidate_id: Mapped[Optional[int]] = mapped_column(
+        ForeignKey("candidates.id", ondelete="CASCADE"), nullable=True, index=True
+    )
+
+    # ---- 1. AI identity disclosure --------------------------------- #
+    #: The status the engine reported for the identity disclosure itself.
+    disclosure_status: Mapped[str] = mapped_column(
+        String(16), nullable=False, default=AiDisclosureStatus.UNKNOWN.value
+    )
+    #: The exact words spoken. Stored verbatim rather than reconstructed from a
+    #: template: the template will change, and the record must not.
+    disclosure_text: Mapped[str] = mapped_column(Text, nullable=False, default="")
+
+    # ---- 2. AI processing permission ------------------------------- #
+    consent_outcome: Mapped[str] = mapped_column(
+        String(20),
+        nullable=False,
+        default=ProcessingConsentOutcome.NOT_ASKED.value,
+        index=True,
+    )
+    #: When the candidate granted or refused. Distinct from ``captured_at``, which
+    #: is when the record was written.
+    consent_timestamp: Mapped[Optional[datetime]] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    capture_method: Mapped[str] = mapped_column(
+        String(20), nullable=False, default=ConsentCaptureMethod.TEST_DOUBLE.value
+    )
+    #: The permission text the candidate heard.
+    consent_text: Mapped[str] = mapped_column(Text, nullable=False, default="")
+
+    # ---- 3-5. Sequence and outcome --------------------------------- #
+    #: Whether identity was confirmed, and as whom. ``None`` means it was never
+    #: reached, which is different from "confirmed as not the candidate".
+    identity_confirmed: Mapped[Optional[bool]] = mapped_column(Boolean, nullable=True)
+    #: True only when the vacancy was actually named to this person. Must be False
+    #: for every wrong-person and refused call; asserted in the tests.
+    vacancy_disclosed: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    #: True when screening questions were asked. Requires a grant *and* a confirmed
+    #: identity, and the tests check that invariant rather than the call sites.
+    screening_started: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    #: The call outcome this record accounts for, for joins without a second read.
+    call_outcome: Mapped[Optional[str]] = mapped_column(String(32), nullable=True)
+
+    # ---- Recording availability ------------------------------------ #
+    #: Always False in this milestone: recording is disabled at build level.
+    recording_available: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    #: What the call recorded about recording. Only disabled states are legal.
+    recording_status: Mapped[str] = mapped_column(
+        String(20), nullable=False, default=RecordingStatus.DISABLED.value
+    )
+    #: Structurally False. Present so the forbidden inference is auditable.
+    recording_permission_inferred_from_ai: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False
+    )
+
+    # ---- Versioning ------------------------------------------------ #
+    disclosure_version: Mapped[str] = mapped_column(
+        String(40), nullable=False, default=DISCLOSURE_VERSION
+    )
+    script_version: Mapped[str] = mapped_column(
+        String(40), nullable=False, default=DISCLOSURE_SCRIPT_VERSION
+    )
+    #: Which engine produced the call. ``mock`` for every row this build writes.
+    provider: Mapped[str] = mapped_column(String(32), nullable=False, default="mock")
+
+    captured_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=utcnow
+    )
+
+    call: Mapped["Call"] = relationship(back_populates="disclosure")
+
+    # ---- Invariants ------------------------------------------------ #
+    def problems(self) -> List[str]:
+        """Every way this record violates the consent contract. Empty is valid.
+
+        Implemented as a method rather than as database CHECK constraints on
+        purpose: SQLite's ``ALTER TABLE`` cannot add a constraint to an existing
+        table, so a CHECK would apply on fresh databases and silently not on
+        upgraded ones. A checked method behaves identically everywhere, and
+        ``app/services/disclosures.py`` refuses to persist a record with problems.
+        """
+        found: List[str] = []
+        outcome = ProcessingConsentOutcome(self.consent_outcome)
+        capture = ConsentCaptureMethod(self.capture_method)
+
+        if not self.disclosure_text.strip():
+            found.append("the identity disclosure text was not recorded.")
+        if not self.consent_text.strip():
+            found.append("the permission-request text was not recorded.")
+
+        # Ordering: nothing beyond stage 2 may have happened without a grant.
+        if self.vacancy_disclosed and not outcome.permits_vacancy_disclosure:
+            found.append(
+                f"the vacancy was disclosed with consent outcome {outcome.value!r}; "
+                "only an explicit grant permits naming the role."
+            )
+        if self.screening_started and not outcome.is_permission:
+            found.append(
+                f"screening started with consent outcome {outcome.value!r}; only a "
+                "grant permits screening."
+            )
+        if self.screening_started and self.identity_confirmed is not True:
+            found.append(
+                "screening started without a confirmed identity, so the candidate "
+                "was never established as the person on the line."
+            )
+        if self.vacancy_disclosed and self.identity_confirmed is not True:
+            found.append(
+                "the vacancy was disclosed before identity confirmation, which "
+                "reveals the role to whoever answered."
+            )
+        if outcome is ProcessingConsentOutcome.WRONG_PERSON and self.vacancy_disclosed:
+            found.append("the vacancy was disclosed to someone who is not the candidate.")
+
+        # Permission requires a grant, and a grant requires a timestamp.
+        if outcome.is_permission and self.consent_timestamp is None:
+            found.append(
+                "consent was granted but no consent timestamp was recorded, so the "
+                "grant cannot be placed in time."
+            )
+
+        # Recording: never available, never inferred, and never a granted status.
+        if self.recording_available:
+            found.append(
+                "recording is marked available, but it is disabled end to end in "
+                "this build."
+            )
+        if self.recording_status == RecordingStatus.AVAILABLE.value:
+            found.append(
+                "recording status is 'available' while recording is disabled."
+            )
+        if self.recording_permission_inferred_from_ai:
+            found.append(
+                "recording permission was inferred from AI-processing permission. "
+                "They are separate decisions and this inference is forbidden."
+            )
+
+        # A method that could claim to be real consent while simulated would make
+        # every grant ambiguous, so an uninterpretable value is a problem too.
+        if not isinstance(capture, ConsentCaptureMethod):
+            found.append(f"capture method {self.capture_method!r} is not recognised.")
+        return found
+
+    @property
+    def is_valid(self) -> bool:
+        return not self.problems()
+
+    @property
+    def is_real_consent(self) -> bool:
+        """Whether this record reflects a real candidate's real decision.
+
+        False for every simulated record and for anything that is not an explicit
+        grant. Aggregation that reports "candidates who consented" must filter on
+        this, or the mock would inflate a compliance number.
+        """
+        return (
+            self.consent_outcome == ProcessingConsentOutcome.GRANTED.value
+            and ConsentCaptureMethod(self.capture_method).is_real
+        )
+
+    def __repr__(self) -> str:  # pragma: no cover
+        return (
+            f"<CallDisclosure call={self.call_id} outcome={self.consent_outcome!r} "
+            f"version={self.disclosure_version!r}>"
+        )
