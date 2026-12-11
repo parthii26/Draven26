@@ -32,7 +32,7 @@ from pathlib import Path
 
 import pytest
 
-from app.security import keyfile
+from app.security import credentials, keyfile
 
 #: The reason reported when this file cannot run. Deliberately explicit, because it
 #: appears in the CI transcript and is quoted in the milestone report.
@@ -250,7 +250,7 @@ class TestProvisioningAndRotation:
         directory = tempfile.mkdtemp(prefix="draven-prov-")
         path = os.path.join(directory, "fresh.key")
         try:
-            status = keyfile.provision_key_file(path)
+            status = credentials.provision_key_file(path)
             assert status.acceptable is True
             assert status.protection_verified is True
 
@@ -266,10 +266,14 @@ class TestProvisioningAndRotation:
         directory = tempfile.mkdtemp(prefix="draven-prov-")
         path = os.path.join(directory, "existing.key")
         try:
-            keyfile.provision_key_file(path)
+            credentials.provision_key_file(path)
             original = Path(path).read_bytes()
-            with pytest.raises(keyfile.KeyFileProtectionError):
-                keyfile.provision_key_file(path)
+            # ``provision_key_file`` raises CredentialStoreError, not
+            # KeyFileProtectionError: refusing to overwrite is a *store* policy
+            # decision, not a platform-protection failure. Asserting the wrong type
+            # would fail on Windows only, where this test is the one that runs.
+            with pytest.raises(credentials.CredentialStoreError):
+                credentials.provision_key_file(path)
             assert Path(path).read_bytes() == original
         finally:
             shutil_rmtree(directory)
@@ -282,8 +286,8 @@ class TestProvisioningAndRotation:
         old_path = os.path.join(directory, "old.key")
         new_path = os.path.join(directory, "new.key")
         try:
-            keyfile.provision_key_file(old_path)
-            keyfile.provision_key_file(new_path)
+            credentials.provision_key_file(old_path)
+            credentials.provision_key_file(new_path)
 
             old_key = Path(old_path).read_bytes()
             new_key = Path(new_path).read_bytes()
@@ -323,7 +327,7 @@ class TestStandaloneVerifier:
             pytest.skip("scripts/verify_windows_acl.py is not present")
 
         key_path = tmp_path / "verified.key"
-        keyfile.provision_key_file(str(key_path))
+        credentials.provision_key_file(str(key_path))
 
         completed = subprocess.run(
             [sys.executable, str(script), "--key", str(key_path), "--json"],
