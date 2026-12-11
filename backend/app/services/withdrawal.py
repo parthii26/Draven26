@@ -52,7 +52,6 @@ import logging
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from enum import StrEnum
-from typing import Optional
 
 from sqlalchemy.orm import Session
 
@@ -66,8 +65,7 @@ from app.domain_enums import (
     TranscriptState,
 )
 from app.models import Call, Candidate
-from app.services import audit, call_lifecycle, extraction, storage
-from app.services import call_jobs as job_service
+from app.services import audit, call_jobs as job_service, call_lifecycle, extraction, storage
 
 logger = logging.getLogger("draven.withdrawal")
 

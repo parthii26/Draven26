@@ -6,8 +6,6 @@ do-not-contact rules are enforced by the backend, not by the UI.
 
 from __future__ import annotations
 
-import pytest
-
 
 def _start_call(client, application_id: int, acknowledged: bool = True):
     return client.post(

@@ -144,7 +144,7 @@ def retrieve_transcript(
             message=str(exc),
             retryable=exc.retryable,
         )
-    except TranscriptFetchError as exc:  # pragma: no cover - defensive
+    except TranscriptFetchError:  # pragma: no cover - defensive
         return RetrievalOutcome(
             state="failed",
             detail="error",

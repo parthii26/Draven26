@@ -40,7 +40,7 @@ from sqlalchemy.orm import Session
 
 from app.config import settings
 from app.domain_enums import CallJobKind, CallJobState
-from app.models import Call, CallJob
+from app.models import CallJob
 
 logger = logging.getLogger("draven.jobs")
 

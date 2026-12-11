@@ -12,6 +12,7 @@ An existing record is **never** silently overwritten or merged.
 
 from __future__ import annotations
 
+import contextlib
 import logging
 from datetime import datetime, timezone
 from typing import Any, Optional, Sequence
@@ -20,7 +21,7 @@ from sqlalchemy import func, or_, select
 from sqlalchemy.orm import Session
 
 from app.domain_enums import PermissionStatus, RecruitmentStatus
-from app.errors import ConflictError, DuplicateCandidateError, NotFoundError, ValidationError
+from app.errors import DuplicateCandidateError, NotFoundError, ValidationError
 from app.models import Application, Call, Candidate
 from app.schemas.candidates import (
     CandidateCreate,
@@ -70,10 +71,10 @@ def find_duplicate(
     """Return an existing candidate matching the phone or email, if any."""
     clauses = []
     if phone_number:
-        try:
+        # An unparseable phone is not an error here: it simply produces no filter,
+        # and the search returns nothing rather than raising at the boundary.
+        with contextlib.suppress(ValueError):
             clauses.append(Candidate.normalized_phone == normalise_phone(phone_number))
-        except ValueError:
-            pass
     if email:
         try:
             normalised = normalise_email(email)
@@ -293,13 +294,15 @@ def update_consent(
         changes[field] = {"from": current, "to": new_value.value}
         setattr(candidate, field, new_value.value)
 
-    if payload.permission_notes is not None:
-        if candidate.permission_notes != payload.permission_notes:
-            changes["permission_notes"] = {
-                "from": candidate.permission_notes,
-                "to": payload.permission_notes,
-            }
-            candidate.permission_notes = payload.permission_notes
+    if (
+        payload.permission_notes is not None
+        and candidate.permission_notes != payload.permission_notes
+    ):
+        changes["permission_notes"] = {
+            "from": candidate.permission_notes,
+            "to": payload.permission_notes,
+        }
+        candidate.permission_notes = payload.permission_notes
 
     if changes:
         candidate.permission_recorded_at = now

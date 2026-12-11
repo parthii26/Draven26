@@ -43,7 +43,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Dict, List, Optional, Sequence
 
-from app.adapters.dograh_boundary import DOGRAH_PROVIDER
+from app.adapters import dograh_boundary, dograh_fixtures
 from app.adapters.base import (
     CallEngineAdapter,
     DialState,
@@ -56,15 +56,12 @@ from app.adapters.base import (
 )
 from app.adapters.conversation import (
     CLOSING,
-    DECLINE_ACKNOWLEDGEMENT,
     FIELD_ORDER,
-    INJECTION_RESPONSE,
-    SCRIPT_VERSION,
     WITHDRAWAL_ACKNOWLEDGEMENT,
     ScreeningField,
     disclosure_text,
 )
-from app.adapters import dograh_boundary, dograh_fixtures
+from app.adapters.dograh_boundary import DOGRAH_PROVIDER
 from app.config import settings
 from app.domain_enums import AiDisclosureStatus, CallOutcome, CallStatus
 

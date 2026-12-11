@@ -14,7 +14,6 @@ it would.
 
 from __future__ import annotations
 
-import json
 import logging
 from urllib.parse import urlsplit
 
@@ -32,7 +31,6 @@ from app.adapters.dograh_boundary import (
 )
 from app.adapters.dograh_http import DograhHttpClient, ProviderTransportError
 from app.domain_enums import AiDisclosureStatus, CallStatus
-
 from tests.dograh_contract_server import (
     MockDograhServer,
     RouteResponse,

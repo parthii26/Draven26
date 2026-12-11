@@ -37,7 +37,6 @@ from sqlalchemy.orm import Session
 
 from app.adapters.base import (
     DialState,
-    EngineError,
     EngineRejected,
     EngineUnavailable,
     InitiateCallRequest,
@@ -48,13 +47,11 @@ from app.db import session_scope
 from app.domain_enums import (
     AiDisclosureStatus,
     CallJobKind,
-    CallJobState,
     CallStatus,
     ReconciliationState,
 )
 from app.models import Application, Call
-from app.services import call_jobs as job_service
-from app.services import call_lifecycle, extraction, reconciliation
+from app.services import call_jobs as job_service, call_lifecycle, extraction, reconciliation
 from app.services.audit import record_audit
 
 logger = logging.getLogger("draven.worker")
@@ -269,7 +266,7 @@ class CallWorker:
                 actor=self.worker_id,
             )
             return False
-        except Exception as exc:  # pragma: no cover - defensive
+        except Exception as exc:  # noqa: BLE001 - mark the job failed, never crash the worker
             job_service.mark_failed(db, job, error=str(exc), retryable=True)
             return False
 

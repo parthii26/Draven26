@@ -2,6 +2,10 @@
 
 from __future__ import annotations
 
+import io
+
+from openpyxl import Workbook, load_workbook
+
 
 def _drain_worker() -> None:
     """Run the durable queue to completion.
@@ -13,11 +17,6 @@ def _drain_worker() -> None:
     from app.services.worker import CallWorker
 
     CallWorker().drain()
-
-import io
-
-import pytest
-from openpyxl import Workbook, load_workbook
 
 
 def _workbook_bytes(rows: list[list], headers: list[str] | None = None) -> bytes:

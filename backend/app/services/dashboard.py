@@ -16,7 +16,6 @@ from app.domain_enums import (
     JobStatus,
     PermissionStatus,
     RecruitmentStatus,
-    ScreeningReviewState,
 )
 from app.models import Application, Call, Candidate, Job
 

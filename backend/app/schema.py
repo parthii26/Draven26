@@ -27,10 +27,9 @@ from typing import Callable, List, Optional
 from sqlalchemy import Engine, inspect, text
 from sqlalchemy.orm import Session
 
-from app.db import Base, engine as default_engine
-
 # Importing models registers every table on Base.metadata.
 from app import models  # noqa: F401  (side-effect import)
+from app.db import Base, engine as default_engine
 
 logger = logging.getLogger("draven.schema")
 
@@ -95,7 +94,10 @@ def _migration_003_provider_fidelity(engine: Engine) -> None:
     check guards each ``ALTER``, so re-running it (which ``_reconcile_schema``
     does on every start-up) costs a catalog read and changes nothing.
     """
-    from app import models  # noqa: F401  (registers metadata)
+    # `models` is imported at module scope, which is what registers every table
+    # on Base.metadata before any of these functions run. The function-local
+    # re-imports that used to sit here were redundant and shadowed the module
+    # binding, which is an F811 rather than a load-bearing side effect.
     from app.db import Base
 
     Base.metadata.create_all(bind=engine)
@@ -142,11 +144,9 @@ def _migration_002_async_calls(engine: Engine) -> None:
     Deliberately additive only: no column is dropped, narrowed or retyped, so a
     database at version 1 keeps every row it had.
     """
-    from app import models
     from app.db import Base
 
     # (1) New tables. ``create_all`` skips tables that already exist.
-    _ = models
     Base.metadata.create_all(bind=engine)
 
     inspector = inspect(engine)

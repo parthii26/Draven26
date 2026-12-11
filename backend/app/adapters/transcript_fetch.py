@@ -46,6 +46,7 @@ testable, and importing it can never cause network traffic.
 
 from __future__ import annotations
 
+import http.client
 import ipaddress
 import json
 import logging
@@ -57,10 +58,8 @@ from dataclasses import dataclass, field
 from typing import Any, Callable, Mapping, Optional, Sequence
 from urllib.parse import urlsplit
 
-import http.client
-
-from app.adapters.base import EngineTurn
 from app.adapters import dograh_boundary
+from app.adapters.base import EngineTurn
 
 logger = logging.getLogger("draven.transcript_fetch")
 
@@ -173,11 +172,9 @@ class TranscriptFetchResult:
 # ===================================================================== #
 def _host_is_forbidden(host: str) -> bool:
     lowered = host.lower().strip(".")
-    if lowered in _FORBIDDEN_HOSTS:
-        return True
-    if any(lowered.endswith(suffix) for suffix in _FORBIDDEN_HOST_SUFFIXES):
-        return True
-    return False
+    return lowered in _FORBIDDEN_HOSTS or any(
+        lowered.endswith(suffix) for suffix in _FORBIDDEN_HOST_SUFFIXES
+    )
 
 
 def validate_transcript_url(
@@ -659,7 +656,7 @@ def make_http_fetch(
         # Resolve and vet once. ``assert_resolved_destination_is_public`` raises
         # TranscriptUrlRejected for a private destination.
         resolve = resolver or _system_resolver
-        addresses = [a for a in resolve(host, parts.port or 443)]
+        addresses = list(resolve(host, parts.port or 443))
 
         # ``allow_private_resolution`` exists only for the offline test suite,
         # which needs a hostname that resolves to loopback so a real TLS server can

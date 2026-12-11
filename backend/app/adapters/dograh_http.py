@@ -210,12 +210,15 @@ class DograhHttpClient:
             except (ValueError, TypeError):
                 # A body that is not JSON is a provider fault, not a transport
                 # one. It is not retried: a broken payload will still be broken.
+                # `from None`: the JSONDecodeError's message can quote a fragment
+                # of the provider body, which may contain call data. The
+                # replacement error is complete on its own.
                 raise ProviderTransportError(
                     "The provider response was not valid JSON.",
                     status_code=status,
                     retryable=False,
                     detail=f"invalid_json:{status}",
-                )
+                ) from None
             if isinstance(parsed, Mapping):
                 decoded = parsed
             else:

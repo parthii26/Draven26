@@ -22,12 +22,12 @@ import pytest
 
 from app.adapters import provider_costs, provider_stack
 from app.adapters.provider_costs import (
-    CallProfile,
     DEEPGRAM_NOVA3_STREAM_PROMO_USD_PER_MIN,
     DEEPGRAM_NOVA3_STREAM_REGULAR_USD_PER_MIN,
     GST_PERCENT,
     USD_TO_INR,
     VOBIZ_INR_PER_MIN,
+    CallProfile,
     compare_sarvam_tiers,
     volume_projection,
 )
@@ -41,7 +41,6 @@ from app.adapters.provider_stack import (
     PIPELINE_MAX_SAMPLE_RATE,
     SARVAM_LANGUAGES,
     SARVAM_RECOMMENDED_VOICE,
-    SARVAM_TTS_MODELS,
     SARVAM_V4_ENGLISH_VOICES,
     VOBIZ_SAMPLE_RATE,
     ProviderStack,
@@ -118,24 +117,17 @@ class TestDravenStack:
         for role in ("stt", "llm", "tts"):
             assert override[role]["provider_connection_uuid"].startswith("<"), role
 
-    def test_a_credential_smuggled_into_settings_is_caught(self):
+    def test_a_credential_smuggled_into_settings_is_caught(self, monkeypatch):
         # Guard the guard: if cross_layer_problems never fired, its passing
-        # assertion above would prove nothing.
-        stack = DRAVEN_STACK
-        cfg = stack.to_dograh_configuration()
+        # assertion above would prove nothing. monkeypatch restores the class
+        # attribute automatically, so the test cannot leave the class patched for
+        # the next test — which the first version of this test did by hand.
+        cfg = DRAVEN_STACK.to_dograh_configuration()
         cfg["stt"]["settings"]["api_key"] = "sk-leaked"
-        original = stack.to_dograh_configuration
-        try:
-            stack.__dict__  # frozen dataclass: patch the method on the class
-        except AttributeError:
-            pass
-        import app.adapters.provider_stack as mod
-
-        mod.ProviderStack.to_dograh_configuration = lambda self: cfg
-        try:
-            assert any("stt.settings" in p for p in stack.cross_layer_problems())
-        finally:
-            mod.ProviderStack.to_dograh_configuration = original
+        monkeypatch.setattr(
+            type(DRAVEN_STACK), "to_dograh_configuration", lambda self: cfg
+        )
+        assert any("stt.settings" in p for p in DRAVEN_STACK.cross_layer_problems())
 
 
 # --------------------------------------------------------------------------- #
@@ -254,7 +246,7 @@ class TestInteractionValidation:
     def test_substituting_a_provider_is_rejected(self, provider):
         # The task fixes the three vendors. Swapping one is a decision to report,
         # not a config tweak to allow.
-        assert getattr(ProviderStack(**{provider: "openai"}), "problems")() != []
+        assert ProviderStack(**{provider: "openai"}).problems() != []
 
 
 # --------------------------------------------------------------------------- #

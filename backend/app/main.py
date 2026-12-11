@@ -25,6 +25,7 @@ from app.api.routes import (
 from app.config import settings
 from app.errors import register_exception_handlers
 from app.schema import init_db
+from app.utils.redaction import secret_value
 
 logging.basicConfig(
     level=getattr(logging, settings.log_level.upper(), logging.INFO),
@@ -121,7 +122,7 @@ def on_startup() -> None:
             "RECORDING_ENABLED is true. Recording is disabled for all of M2; "
             "see M2_VOICE_ENGINE_AUDIT.md §9 before enabling it."
         )
-    if not settings.dograh_webhook_secret:
+    if not secret_value(settings.dograh_webhook_secret):
         logger.warning(
             "DOGRAH_WEBHOOK_SECRET is empty: the webhook receiver accepts "
             "unauthenticated deliveries. Payloads are still never trusted, but "

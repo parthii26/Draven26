@@ -46,17 +46,16 @@ from app.domain_enums import (
     CallStatus,
     ExtractionState,
     ReconciliationState,
-    TranscriptState,
     RecordingStatus,
     RecruitmentStatus,
     ScreeningReviewState,
+    TranscriptState,
 )
-from app.models import Application, Call, Candidate, ScreeningQuestion
-from app.services import audit, call_lifecycle, extraction, transcripts
-from app.services import transcript_retrieval
-from app.services.withdrawal import WithdrawalResult
-from app.services.applications import change_status
+from app.models import Application, Call, ScreeningQuestion
 from app.schemas.candidates import StatusChangeRequest
+from app.services import audit, call_lifecycle, extraction, transcript_retrieval, transcripts
+from app.services.applications import change_status
+from app.services.withdrawal import WithdrawalResult
 
 logger = logging.getLogger("draven.reconciliation")
 

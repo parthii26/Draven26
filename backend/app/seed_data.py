@@ -183,7 +183,7 @@ def seed_demo_data(db: Session) -> dict[str, int]:
     created = {"jobs": 0, "candidates": 0, "applications": 0}
 
     jobs: list[Job] = []
-    for title, department, emp_type, location, exp, skills in _DEMO_JOBS:
+    for title, department, _emp_type, location, exp, skills in _DEMO_JOBS:
         job = db.scalar(select(Job).where(Job.title == title))
         if job is None:
             job = Job(

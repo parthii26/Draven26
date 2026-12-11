@@ -52,8 +52,8 @@ from app.domain_enums import (
     CallOutcome,
     CallStatus,
     PermissionStatus,
-    RecruitmentStatus,
     RecordingStatus,
+    RecruitmentStatus,
     ReviewStatus,
     ScreeningReviewState,
 )
@@ -61,14 +61,13 @@ from app.errors import (
     ConflictError,
     ConsentError,
     NotFoundError,
-    ProviderError,
     StateError,
     ValidationError,
 )
 from app.models import Application, Call, Candidate, Job, ScreeningAnswer, ScreeningQuestion
 from app.schemas.calls import CallStartRequest
-from app.services import call_jobs as job_service
-from app.services import call_lifecycle
+from app.schemas.candidates import StatusChangeRequest
+from app.services import call_jobs as job_service, call_lifecycle
 from app.services.applications import (
     _application_label,
     change_status,
@@ -77,7 +76,6 @@ from app.services.applications import (
 )
 from app.services.audit import record_audit
 from app.services.consent import evaluate_call_eligibility, recording_message
-from app.schemas.candidates import StatusChangeRequest
 
 logger = logging.getLogger("draven.calls")
 
@@ -298,10 +296,11 @@ def start_call(
         )
 
     # --- 5. Create the call and snapshot permissions ---
-    # Recording is disabled for all of M2, so the call never permits it. The
-    # candidate's actual permission is still snapshotted, because that is the
-    # basis for the decision and must remain auditable.
-    recording_permitted = False
+    # Recording is disabled for all of M2. The candidate's permission is still
+    # snapshotted below (recording_permission_snapshot) because that is the basis
+    # for the decision and must stay auditable — but no boolean named
+    # `recording_permitted` is computed, because nothing consulted it. A variable
+    # that reads like a safety gate and is never checked is worse than none.
     now = datetime.now(timezone.utc)
 
     call = Call(
@@ -347,14 +346,16 @@ def start_call(
 
     # Move the application into "Calling".
     current_status = RecruitmentStatus(application.recruitment_status)
-    if current_status is not RecruitmentStatus.CALLING:
-        if RecruitmentStatus.CALLING in _allowed_from(current_status):
-            change_status(
-                db,
-                application,
-                StatusChangeRequest(status=RecruitmentStatus.CALLING),
-                actor=payload.hr_operator,
-            )
+    if (
+        current_status is not RecruitmentStatus.CALLING
+        and RecruitmentStatus.CALLING in _allowed_from(current_status)
+    ):
+        change_status(
+            db,
+            application,
+            StatusChangeRequest(status=RecruitmentStatus.CALLING),
+            actor=payload.hr_operator,
+        )
 
     # --- 6. Queue durable work. The request ends here. ---
     call_lifecycle.require(call.call_status, CallStatus.QUEUED)

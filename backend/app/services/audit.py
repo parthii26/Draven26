@@ -11,14 +11,19 @@ from typing import Any, Iterable, Mapping, Optional
 from sqlalchemy.orm import Session
 
 from app.models import AuditEvent
+from app.utils.redaction import REDACTED, is_secret_key
 
 #: Field names that must never be written into the audit log verbatim.
-_REDACTED_FIELDS = frozenset({"password", "token", "secret", "api_key"})
+#:
+#: The rule now lives in :mod:`app.utils.redaction`. This module previously
+#: carried its own exact-name set, which missed ``authorization``,
+#: ``credential`` and ``signature`` — so an audit summary could record a signed
+#: URL that the provider boundary would have redacted. One predicate, one answer.
+_REDACTED_FIELDS = None  # deprecated alias; prefer ``is_secret_key``
 
 
 def _is_redacted(field: str) -> bool:
-    lowered = field.lower()
-    return any(marker in lowered for marker in _REDACTED_FIELDS)
+    return is_secret_key(field)
 
 
 def diff_fields(
@@ -32,7 +37,7 @@ def diff_fields(
         if old == new:
             continue
         if _is_redacted(field):
-            summary[field] = {"from": "***", "to": "***"}
+            summary[field] = {"from": REDACTED, "to": REDACTED}
         else:
             summary[field] = {"from": old, "to": new}
     return summary

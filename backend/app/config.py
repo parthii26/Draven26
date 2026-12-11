@@ -14,8 +14,10 @@ from functools import lru_cache
 from pathlib import Path
 from typing import Annotated, List, Optional
 
-from pydantic import Field, field_validator
+from pydantic import Field, SecretStr, field_validator
 from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
+
+from app.utils.redaction import secret_value
 
 # backend/app/config.py -> backend/
 BACKEND_DIR: Path = Path(__file__).resolve().parent.parent
@@ -107,9 +109,17 @@ class Settings(BaseSettings):
     #: Shared secret a future Dograh webhook must present. Empty disables the
     #: receiver's authentication check, which is only safe because the receiver
     #: never trusts payload content (see the webhook module).
-    dograh_webhook_secret: str = ""
+    #:
+    #: ``SecretStr`` so that ``repr(settings)``, ``str(settings)`` and
+    #: ``model_dump()`` render ``**********`` instead of the value. Before this
+    #: change a stray ``print(settings)`` in a debug session wrote the secret to
+    #: stdout, and this project's own test suite constructs ``Settings()``
+    #: frequently. Read the value with ``.get_secret_value()`` at the single
+    #: point of use; nothing else should unwrap it.
+    dograh_webhook_secret: SecretStr = SecretStr("")
     #: API key for the authenticated provider pull. Deliberately unset.
-    dograh_api_key: str = ""
+    #: ``SecretStr`` for the same reason as the webhook secret.
+    dograh_api_key: SecretStr = SecretStr("")
 
     # ---- Dograh activation (M2.6) ------------------------------------
     #: Master switch. **False by default.** Setting ``CALL_PROVIDER=dograh`` is
@@ -243,7 +253,7 @@ class Settings(BaseSettings):
                 "otherwise travel in plaintext."
             )
 
-        if not (self.dograh_api_key or "").strip():
+        if not secret_value(self.dograh_api_key).strip():
             problems.append("DOGRAH_API_KEY is empty.")
 
         uuid = (self.dograh_workflow_uuid or "").strip()

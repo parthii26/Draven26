@@ -29,6 +29,7 @@ Design notes
 
 from __future__ import annotations
 
+import contextlib
 import json
 import ssl
 import tempfile
@@ -38,6 +39,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Mapping, Optional
 from urllib.parse import urlsplit
+
 
 # --------------------------------------------------------------------------- #
 # Certificate generation
@@ -54,11 +56,12 @@ def _generate_self_signed_cert(directory: Path) -> tuple[Path, Path]:
     subject = "/CN=127.0.0.1"
 
     try:  # Preferred: no subprocess.
+        import datetime
+
         from cryptography import x509
         from cryptography.hazmat.primitives import hashes, serialization
         from cryptography.hazmat.primitives.asymmetric import rsa
         from cryptography.x509.oid import NameOID
-        import datetime
 
         key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
         name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "127.0.0.1")])
@@ -314,7 +317,7 @@ class MockDograhServer:
                     RecordedRequest(
                         method=self.command,
                         path=self.path,
-                        headers={k: v for k, v in self.headers.items()},
+                        headers=dict(self.headers.items()),
                         body=body,
                     )
                 )
@@ -338,10 +341,8 @@ class MockDograhServer:
                     # Closing without a response models a network failure, which
                     # the client must classify as retryable — not as a rejection.
                     self.close_connection = True
-                    try:
+                    with contextlib.suppress(OSError):
                         self.connection.close()
-                    except OSError:
-                        pass
                     return
 
                 if response.raw_body is not None:

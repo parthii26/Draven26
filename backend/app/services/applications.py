@@ -309,14 +309,17 @@ def change_status(
             )
 
     # Leaving DO_NOT_CONTACT requires the candidate flag to be cleared first.
-    if current is RecruitmentStatus.DO_NOT_CONTACT and candidate is not None:
-        if candidate.do_not_contact:
-            raise ConflictError(
-                "This candidate is still marked Do Not Contact. Clear the "
-                "candidate-level flag before moving the application out of "
-                "'Do not contact'.",
-                details={"candidate_id": candidate.id},
-            )
+    if (
+        current is RecruitmentStatus.DO_NOT_CONTACT
+        and candidate is not None
+        and candidate.do_not_contact
+    ):
+        raise ConflictError(
+            "This candidate is still marked Do Not Contact. Clear the "
+            "candidate-level flag before moving the application out of "
+            "'Do not contact'.",
+            details={"candidate_id": candidate.id},
+        )
 
     previous = application.recruitment_status
     application.recruitment_status = target.value

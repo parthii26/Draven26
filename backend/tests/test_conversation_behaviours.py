@@ -27,12 +27,9 @@ from __future__ import annotations
 
 import re
 
-import pytest
-
 from app.adapters import conversation
 from app.adapters.base import InitiateCallRequest
 from app.adapters.conversation import (
-    DISCLOSURE_TEMPLATE,
     RULES,
     ScreeningField,
     disclosure_text,

@@ -17,8 +17,8 @@ from app.schemas.jobs import (
     ScreeningQuestionCreate,
     ScreeningQuestionUpdate,
 )
-from app.services.audit import record_audit
 from app.seed_data import add_default_questions
+from app.services.audit import record_audit
 
 logger = logging.getLogger("draven.jobs")
 

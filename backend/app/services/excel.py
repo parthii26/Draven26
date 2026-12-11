@@ -22,7 +22,7 @@ from __future__ import annotations
 import io
 import logging
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from datetime import datetime
 from typing import Any, BinaryIO, Optional
 
 from openpyxl import Workbook, load_workbook
@@ -31,7 +31,7 @@ from openpyxl.utils import get_column_letter
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from app.domain_enums import CandidateSource, PermissionStatus
+from app.domain_enums import CandidateSource
 from app.errors import ImportError_
 from app.models import Application, Call, Candidate, Job, ScreeningAnswer
 from app.schemas.candidates import CandidateCreate
@@ -339,7 +339,7 @@ def _import_row(
             candidate_source=default_source,
         )
         candidate = candidate_service.create_candidate(db, payload)
-    except Exception as exc:
+    except Exception as exc:  # noqa: BLE001 - one bad row must not abort the import
         summary.failed += 1
         message = getattr(exc, "message", str(exc))
         summary.errors.append(RowError(row_number, None, str(message)))
@@ -492,12 +492,11 @@ def export_candidates_workbook(
     candidates = db.scalars(stmt).all()
 
     if job_id is not None:
-        allowed = {
-            row
-            for row in db.scalars(
+        allowed = set(
+            db.scalars(
                 select(Application.candidate_id).where(Application.job_id == job_id)
             ).all()
-        }
+        )
         candidates = [c for c in candidates if c.id in allowed]
 
     for candidate in candidates:

@@ -45,8 +45,8 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+from typing import Any, Mapping, Optional, Protocol, Sequence
 from urllib.parse import quote
-from typing import Any, Callable, Mapping, Optional, Protocol, Sequence
 
 from app.adapters.base import (
     CallEngineAdapter,
@@ -61,6 +61,7 @@ from app.adapters.base import (
 )
 from app.adapters.dograh_http import DograhHttpClient
 from app.domain_enums import AiDisclosureStatus, CallOutcome, CallStatus
+from app.utils.redaction import SECRET_PATTERN, secret_value
 
 #: Provider name stored in ``Call.call_provider`` when this boundary is used.
 DOGRAH_PROVIDER = "dograh"
@@ -97,11 +98,7 @@ def _run_id_is_safe(candidate: str) -> bool:
     meaningful. ``.`` may still appear (``run_1.2``), so this is not a blanket ban
     on dots.
     """
-    if not _RUN_ID_PATTERN.match(candidate):
-        return False
-    if ".." in candidate:
-        return False
-    return True
+    return bool(_RUN_ID_PATTERN.match(candidate)) and ".." not in candidate
 
 #: Workflow ids stay integer-only. The documented run-details route takes an
 #: integer workflow id, and unlike run ids there is no competing format to
@@ -180,9 +177,12 @@ UNMAPPED_DISPOSITION_OUTCOME = CallOutcome.PARTIAL_SCREENING
 
 #: Keys that must never be persisted verbatim from a provider payload: they can
 #: carry a bearer token in a download URL or a signed query string.
-_REDACT_KEY_PATTERN = re.compile(
-    r"token|secret|key|password|signature|credential|authorization", re.IGNORECASE
-)
+#:
+#: Now derived from :data:`app.utils.redaction.SECRET_PATTERN` so this module,
+#: ``services/events`` and ``services/audit`` cannot disagree about what a secret
+#: is. The local list here previously included a bare ``key``, which redacted the
+#: LLM ``keyterm`` settings; the shared markers use ``api_key`` instead.
+_REDACT_KEY_PATTERN = SECRET_PATTERN
 
 #: Provider field names that mean "the candidate revoked AI permission".
 _WITHDRAWAL_KEYS = (
@@ -770,9 +770,11 @@ def redact_payload(value: Any, *, depth: int = 0) -> Any:
         redacted: dict[str, Any] = {}
         for key, item in value.items():
             name = str(key)
-            if _REDACT_KEY_PATTERN.search(name):
-                redacted[name] = "<redacted>"
-            elif isinstance(item, str) and _REDACT_KEY_PATTERN.search(item[:200]):
+            # A secret can be in the key name or in a string value (a signed
+            # URL under a neutral key like "download_url"). Either means redact.
+            if _REDACT_KEY_PATTERN.search(name) or (
+                isinstance(item, str) and _REDACT_KEY_PATTERN.search(item[:200])
+            ):
                 redacted[name] = "<redacted>"
             else:
                 redacted[name] = redact_payload(item, depth=depth + 1)
@@ -1100,7 +1102,7 @@ class DograhAdapter(CallEngineAdapter):
             settings = _settings
         return cls(
             base_url=settings.dograh_base_url,
-            api_key=settings.dograh_api_key,
+            api_key=secret_value(settings.dograh_api_key),
             workflow_uuid=settings.dograh_workflow_uuid,
             workflow_id=settings.dograh_workflow_id,
             telephony_configuration_id=settings.dograh_telephony_configuration_id,
@@ -1234,8 +1236,10 @@ class DograhAdapter(CallEngineAdapter):
                 detail=f"trigger:status:{exc.status_code}",
             ) from exc
 
-        dial_state = map_initiate_status(response.status_code, response.body)
-
+        # No `dial_state` here: it is computed once, after the error branches
+        # below have had their say, so that a 401 is reported as a credential
+        # rejection rather than collapsing into "rejected". A second assignment
+        # here once shadowed nothing and was dead code.
         if response.status_code in (401, 403):
             raise EngineRejected(
                 "The provider rejected the API credentials.",

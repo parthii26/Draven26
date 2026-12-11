@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import pytest
 
-from app.domain_enums import PermissionStatus
 from app.services.consent import evaluate_call_eligibility, recording_message
 from app.utils.normalization import (
     normalise_email,

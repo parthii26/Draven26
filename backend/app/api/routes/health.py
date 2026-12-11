@@ -8,11 +8,11 @@ from fastapi import APIRouter, Depends
 from sqlalchemy.orm import Session
 
 from app import __version__
+from app.adapters.activation_gate import current_activation_state
+from app.adapters.conversation import SCRIPT_VERSION, disclosure_text
 from app.api import deps  # noqa: F401  (kept for symmetry / future use)
 from app.config import settings
 from app.db import get_db
-from app.adapters.activation_gate import current_activation_state
-from app.adapters.conversation import SCRIPT_VERSION, disclosure_text
 from app.domain_enums import (
     AiDisclosureStatus,
     CallOutcome,
@@ -27,8 +27,8 @@ from app.domain_enums import (
     ScreeningReviewState,
     label_map,
 )
-from app.schemas.common import EnumOption, HealthResponse, MetadataResponse
 from app.schema import current_version, health_check
+from app.schemas.common import EnumOption, HealthResponse, MetadataResponse
 
 router = APIRouter(tags=["system"])
 
@@ -45,7 +45,7 @@ def health(db: Session = Depends(get_db)) -> HealthResponse:
     try:
         health_check()
         schema_version = current_version()
-    except Exception as exc:  # pragma: no cover - failure path
+    except Exception as exc:  # noqa: BLE001 - health must report degraded, never 500
         database = f"error: {exc}"
 
     return HealthResponse(

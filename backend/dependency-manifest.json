@@ -1,0 +1,91 @@
+{
+  "_comment": [
+    "Recorded dependency facts for the Dograh/Pipecat voice path.",
+    "",
+    "Draven does NOT install pipecat. This file records what the voice stack",
+    "actually resolves to, so a compatibility claim can be checked against a",
+    "recorded version rather than against 'latest'. The M2.8a audit found that",
+    "Dograh v1.53.0 pins only tuner-pipecat-sdk==0.3.1, whose sole pipecat",
+    "constraint is pipecat-ai>=1.0.0 - so a fresh install can pick up any",
+    "pipecat at or above 1.0.0, including a future major.",
+    "",
+    "verify_dependencies.py checks these values against PyPI. It is a",
+    "verification script, not an installer: it makes no change and installs",
+    "nothing."
+  ],
+  "recorded_on": "2026-12-10",
+  "draven": {
+    "interpreter_target": "3.12.10",
+    "interpreter_used_for_verification": "3.11.2",
+    "runtime_dependencies": {
+      "fastapi": "0.166.0",
+      "uvicorn[standard]": "0.56.0",
+      "sqlalchemy": "2.1.10",
+      "pydantic": "2.14.4",
+      "pydantic-settings": "2.16.4",
+      "python-multipart": "0.0.34",
+      "openpyxl": "3.1.5"
+    },
+    "dev_dependencies": {
+      "httpx": "0.29.0",
+      "pytest": "9.2.0",
+      "ruff": "0.17.7"
+    },
+    "notes": [
+      "httpx is dev-only (TestClient). The runtime Dograh client uses the",
+      "standard library, so no transport dependency exists in production.",
+      "ruff was added to the project venv in M2.8b to satisfy the lint gate. It",
+      "is a developer tool and is not in requirements.txt."
+    ]
+  },
+  "dograh": {
+    "version": "1.53.0",
+    "source": "dograh-hq/dograh, tag dograh-v1.53.0",
+    "released": "2026-11-30",
+    "pins_pipecat": false,
+    "lockfile_for_pipecat_chain": null,
+    "pinned_voice_sdk": "tuner-pipecat-sdk==0.3.1"
+  },
+  "pipecat": {
+    "constraint_from_dograh": "pipecat-ai>=1.0.0",
+    "verified_version": "1.18.0",
+    "verified_upload_time": "2026-12-05T06:26:40",
+    "requires_python": ">=3.11",
+    "is_pinned_by_dograh": false,
+    "recommended_pin": "pipecat-ai==1.18.0",
+    "_recommended_pin_rationale": [
+      "Dograh does not own a lockfile, so the pin belongs wherever the Dograh",
+      "image is built, not in Draven. pytest fails if this record declares a",
+      "different version than the one the source facts were verified against,",
+      "so the two cannot drift apart silently."
+    ]
+  },
+  "tuner_pipecat_sdk": {
+    "version": "0.3.1",
+    "requires_python": "<3.14,>=3.11",
+    "runtime_dependencies": ["httpx>=0.27", "loguru~=0.7.2", "pipecat-ai>=1.0.0", "pydantic>=2.0"],
+    "role": "observability/telemetry SDK; it does not implement STT, TTS or audio conversion"
+  },
+  "verified_source_facts": {
+    "_comment": [
+      "Each of these was read from pipecat-ai 1.18.0 source. Tests assert them",
+      "against app.adapters.audio_pipeline and provider_stack, so a change to",
+      "the constants without updating this record fails the suite."
+    ],
+    "sarvam_tts_class": "SarvamTTSService(InterruptibleTTSService) -> WebsocketTTSService",
+    "sarvam_ws_url": "wss://api.sarvam.ai/text-to-speech/ws",
+    "sarvam_output_codec": "linear16",
+    "sarvam_output_bitrate_declared": "128k",
+    "sarvam_native_sample_rate": 24000,
+    "channels": 1,
+    "pipeline_max_sample_rate": 16000,
+    "vobiz_sample_rate": 8000,
+    "vobiz_content_type": "audio/x-mulaw;rate=8000",
+    "resampler_class": "SincStreamAudioResampler",
+    "resampler_passband_fraction": 0.9,
+    "default_text_aggregation": "sentence",
+    "sentence_aggregation_latency_ms": [200, 300],
+    "push_silence_after_stop_default": false,
+    "dograh_silence_time_s_is_inert": true
+  }
+}

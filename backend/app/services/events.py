@@ -34,8 +34,8 @@ from __future__ import annotations
 
 import hashlib
 import json
-import re
 import logging
+import re
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any, Mapping, Optional
@@ -48,6 +48,7 @@ from app.domain_enums import CallJobKind, EventProcessingState
 from app.models import Call, CallEvent
 from app.services import call_jobs as job_service
 from app.services.audit import record_audit
+from app.utils.redaction import redact_mapping
 
 logger = logging.getLogger("draven.events")
 
@@ -380,17 +381,14 @@ def _safe_body(body: Mapping[str, Any]) -> dict[str, Any]:
     Notification bodies should contain only ids and statuses, but a provider (or
     an attacker) could include a token. Storing one would put a secret in the
     database and in any dump taken from it.
+
+    Delegates to :func:`app.utils.redaction.redact_mapping`. This module used to
+    match ``token|secret|key|password|authorization`` on the key name, which
+    missed ``signature`` and ``credential`` — the two markers most likely to
+    appear in a signed provider URL. It also now recurses, so a nested
+    ``{"tts": {"api_key": ...}}`` is caught rather than stored whole.
     """
-    redacted: dict[str, Any] = {}
-    for key, value in body.items():
-        lowered = str(key).lower()
-        if any(marker in lowered for marker in ("token", "secret", "key", "password", "authorization")):
-            redacted[key] = "***"
-        elif isinstance(value, (str, int, float, bool)) or value is None:
-            redacted[key] = value
-        else:
-            redacted[key] = "<omitted>"
-    return redacted
+    return redact_mapping(body)
 
 
 def events_for_call(db: Session, call_id: int) -> list[CallEvent]:

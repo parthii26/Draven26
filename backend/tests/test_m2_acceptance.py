@@ -246,7 +246,6 @@ def test_03b_stranded_call_is_requeued_after_restart(
     may be holding a live run) but the process died before reconciling it. Nothing
     would ever move the call again without recovery.
     """
-    from datetime import datetime, timezone
 
     from app.models import Call, CallJob
     from app.services.worker import recover_after_restart
@@ -350,9 +349,16 @@ def test_06_invalid_webhook_is_rejected(client, raw_body, expected_status):
 
 
 def test_06b_webhook_with_wrong_secret_is_unauthorised(client, monkeypatch):
+    # A SecretStr, not a bare string. monkeypatch bypasses validation, so a plain
+    # str here would install a value the production type never allows and the
+    # test would then be exercising a state that cannot occur.
+    from pydantic import SecretStr
+
     from app.config import settings
 
-    monkeypatch.setattr(settings, "dograh_webhook_secret", "expected-secret", raising=False)
+    monkeypatch.setattr(
+        settings, "dograh_webhook_secret", SecretStr("expected-secret"), raising=False
+    )
 
     response = _post_webhook(client, {"workflow_run_id": "123"}, secret="wrong-secret")
     assert response.status_code == 401
@@ -515,8 +521,8 @@ def test_09_temporary_reconciliation_failure_retries(
     adapter.fetch_run = flaky
 
     # Dial: initiate succeeds, the first fetch fails, so the job is retried.
-    from app.services.worker import CallWorker
-
+    # CallWorker is already imported at the top of this test; re-importing it here
+    # shadowed the first binding for no reason.
     CallWorker(adapter=adapter).drain()
 
     db.expire_all()
@@ -581,16 +587,15 @@ def test_10b_terminal_states_absorb_duplicate_events(
     client, make_candidate, make_job, make_application, db
 ):
     """A late or repeated event must never overwrite a final outcome."""
+    from app.adapters.mock_dograh import get_call_adapter
     from app.models import Call
     from app.services import reconciliation
-    from app.adapters.mock_dograh import get_call_adapter
 
     _, _, application = _make_app(
         client, make_candidate, make_job, make_application, phone="+919100000010"
     )
     call = _run(client, application["id"])
     call_id = call["id"]
-    original_outcome = call["call_outcome"]
     original_status = call["call_status"]
     run_id = call["external_call_id"]
 
@@ -653,7 +658,7 @@ def test_12_reingesting_a_transcript_does_not_duplicate_lines(
 ):
     from app.adapters.mock_dograh import get_call_adapter
     from app.models import Call, TranscriptEntry
-    from app.services import reconciliation, transcripts
+    from app.services import transcripts
 
     call = _run(
         client,
@@ -788,7 +793,6 @@ def test_15_withdrawal_mid_call_stops_everything(
     that one fact.
     """
     from app.adapters.mock_dograh import get_call_adapter
-    from app.domain_enums import CallOutcome
     from app.models import Call, ScreeningAnswer, TranscriptEntry
     from app.services.worker import CallWorker
 
@@ -963,7 +967,9 @@ def test_17_do_not_contact_blocks_absolutely(
 def test_18_audit_records_the_whole_async_lifecycle(
     client, make_candidate, make_job, make_application
 ):
-    call = _run(
+    # The run is the side effect; test 18 asserts on the audit table, not on the
+    # returned call, so the result is deliberately not bound.
+    _run(
         client,
         _make_app(
             client, make_candidate, make_job, make_application, phone="+919100000020"

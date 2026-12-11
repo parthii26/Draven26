@@ -175,7 +175,7 @@ def _make_handler(server: FixtureServer):
         def log_message(self, *args: object) -> None:  # silence test output
             pass
 
-        def do_GET(self) -> None:  # noqa: N802 - stdlib naming
+        def do_GET(self) -> None:  # stdlib naming; noqa not needed (N not enabled)
             import time
 
             server.requests.append(

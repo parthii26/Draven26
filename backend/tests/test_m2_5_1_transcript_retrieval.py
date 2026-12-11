@@ -24,17 +24,11 @@ fixture's self-signed certificate). Certificate verification is never disabled.
 
 from __future__ import annotations
 
-import json
-import logging
-
-import pytest
-
-from app.adapters import dograh_fixtures, transcript_fetch
+from app.adapters import dograh_fixtures, mock_dograh, transcript_fetch
 from app.adapters.base import EngineRunSnapshot
-from app.adapters.transcript_fetch import TranscriptUrlRejected
-from app.adapters import mock_dograh
 from app.services import transcript_retrieval
 from tests.fixture_transcript_server import FIXTURE_HOST, FixtureServer
+
 
 #: The port allowance the *tests* pass explicitly. Production never supplies one;
 #: see ``DEFAULT_TLS_PORTS`` and the tests in ``test_m2_5_1_security.py`` that pin
@@ -118,9 +112,9 @@ def test_the_worker_retrieves_a_transcript_over_real_https(client, make_candidat
 
 
 def test_retrieval_records_its_outcome_on_the_reconcile_result(client, make_candidate, make_job, make_application, db):
-    from app.services import reconciliation
     from app.adapters.mock_dograh import get_call_adapter
     from app.models import Call
+    from app.services import reconciliation
 
     with FixtureServer(document=_transcript_document()) as server:
         mock_dograh.set_mock_transcript_base_url(server.base_url())
@@ -186,7 +180,7 @@ def test_a_url_alone_yields_no_turns_when_retrieval_is_disabled(client, make_can
 
 
 def test_an_empty_allow_list_refuses_to_fetch_even_when_enabled(client, make_candidate, make_job, make_application, db):
-    from app.models import Call, TranscriptEntry
+    from app.models import TranscriptEntry
 
     with FixtureServer(document=_transcript_document()) as server:
         mock_dograh.set_mock_transcript_base_url(server.base_url())
@@ -279,9 +273,9 @@ def test_an_inline_transcript_is_used_without_any_network_call(client, make_cand
 # 4. Idempotency: a retried reconciliation cannot duplicate lines
 # ===================================================================== #
 def test_retrieving_the_same_transcript_twice_does_not_duplicate_turns(client, make_candidate, make_job, make_application, db):
-    from app.services import reconciliation
     from app.adapters.mock_dograh import get_call_adapter
     from app.models import Call, TranscriptEntry
+    from app.services import reconciliation
 
     with FixtureServer(document=_transcript_document()) as server:
         mock_dograh.set_mock_transcript_base_url(server.base_url())

@@ -22,8 +22,7 @@ from app.schemas.candidates import (
     DoNotContactUpdate,
 )
 from app.schemas.common import Message, Page
-from app.services import candidates as service
-from app.services import excel
+from app.services import candidates as service, excel
 
 router = APIRouter(prefix="/candidates", tags=["candidates"])
 

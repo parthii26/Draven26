@@ -43,7 +43,6 @@ from app.domain_enums import (
     AiDisclosureStatus,
     CallJobKind,
     CallJobState,
-    CallOutcome,
     CallStatus,
     CandidateSource,
     EmploymentType,

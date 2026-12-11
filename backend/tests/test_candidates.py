@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-import pytest
-
 
 def test_create_and_get_candidate(client, make_candidate):
     created = make_candidate(name="Asha Rao", phone="+919000001111")
@@ -79,7 +77,9 @@ def test_update_candidate_changes_fields_and_rejects_duplicate_phone(
     client, make_candidate
 ):
     one = make_candidate(name="One", phone="+919000006666", email="one@example.invalid")
-    two = make_candidate(name="Two", phone="+919000007777", email="two@example.invalid")
+    # Created but never referenced by name: its existence is the point, because
+    # the duplicate check below must not collide with *it*.
+    make_candidate(name="Two", phone="+919000007777", email="two@example.invalid")
 
     ok = client.patch(f"/api/candidates/{one['id']}", json={"full_name": "One Updated"})
     assert ok.status_code == 200

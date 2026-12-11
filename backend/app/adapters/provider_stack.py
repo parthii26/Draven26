@@ -34,7 +34,6 @@ a claim about a transitive dependency requires reading that dependency.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from enum import Enum
 
 # --------------------------------------------------------------------------- #
 # Verified model identifiers
@@ -313,12 +312,13 @@ class ProviderStack:
                     f"Voice {self.tts_voice!r} is not a bulbul:v4-flash voice. V3 "
                     "voice names do not work on V4 and vice versa."
                 )
-        elif self.tts_model == "bulbul:v3":
-            if self.tts_voice.startswith(("shubh_en", "simran_en", "ishita_en")):
-                issues.append(
-                    f"Voice {self.tts_voice!r} is a v4-flash English voice and is "
-                    "not in SARVAM_V3_VOICES; bulbul:v3 expects a v3 voice name."
-                )
+        elif self.tts_model == "bulbul:v3" and self.tts_voice.startswith(
+            ("shubh_en", "simran_en", "ishita_en")
+        ):
+            issues.append(
+                f"Voice {self.tts_voice!r} is a v4-flash English voice and is "
+                "not in SARVAM_V3_VOICES; bulbul:v3 expects a v3 voice name."
+            )
         return issues
 
     @staticmethod

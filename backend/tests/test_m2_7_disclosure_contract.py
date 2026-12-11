@@ -171,7 +171,7 @@ def test_only_granted_permits_processing():
 
 def test_the_consent_vocabulary_is_deliberately_narrow():
     """Widening it silently would let "yes" become permission."""
-    assert ALLOWED_CONSENT_VALUES == {"granted", "declined", "withdrawn", "unknown"}
+    assert {"granted", "declined", "withdrawn", "unknown"} == ALLOWED_CONSENT_VALUES
 
 
 # =========================================================================== #

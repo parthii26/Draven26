@@ -502,7 +502,6 @@ def test_unknown_disclosure_does_not_become_a_completed_screening_on_a_call(
     CallWorker().drain()
 
     call_id = response.json()["call"]["id"]
-    detail = client.get(f"/api/calls/{call_id}").json()
 
     # Strip the disclosure signal from the provider payload to model a real
     # Dograh response, which has no such field.

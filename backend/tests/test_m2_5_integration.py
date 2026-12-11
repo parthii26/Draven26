@@ -638,7 +638,7 @@ def test_a_duplicate_webhook_does_not_apply_twice(client, ready, db):
 
 def test_a_queued_call_survives_a_restart(client, ready, db):
     """The queue is the database, so work outlives the process."""
-    from app.models import Call, CallJob
+    from app.models import CallJob
     from app.services import worker as worker_module
 
     candidate, job, application = ready(phone="+919000040024")

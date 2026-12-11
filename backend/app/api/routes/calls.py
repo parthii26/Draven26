@@ -10,17 +10,16 @@ from sqlalchemy.orm import Session
 from app.api.deps import serialise_answer, serialise_call
 from app.config import settings
 from app.db import get_db
-from app.domain_enums import ReviewStatus
 from app.domain_enums import CallJobKind
 from app.models import CallEvent
 from app.schemas.calls import (
-    CallCancelRequest,
-    CallReconcileResponse,
-    CallReplayResponse,
     AnswerCorrectionRequest,
+    CallCancelRequest,
     CallCompleteResponse,
     CallDetail,
     CallOut,
+    CallReconcileResponse,
+    CallReplayResponse,
     CallStartRequest,
     CallStartResponse,
     RecordingStatusInfo,
@@ -28,7 +27,7 @@ from app.schemas.calls import (
     ScreeningAnswerOut,
     TranscriptTurn,
 )
-from app.schemas.common import Message, Page
+from app.schemas.common import Page
 from app.services import calls as service
 
 router = APIRouter(prefix="/calls", tags=["calls"])

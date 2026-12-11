@@ -34,7 +34,7 @@ from fastapi.testclient import TestClient  # noqa: E402
 
 from app.db import SessionLocal, engine  # noqa: E402
 from app.main import app  # noqa: E402
-from app.schema import drop_all, init_db  # noqa: E402
+from app.schema import init_db  # noqa: E402
 
 
 @pytest.fixture(scope="session", autouse=True)
@@ -149,9 +149,11 @@ def worker():
 @pytest.fixture(autouse=True)
 def _reset_mock_engine():
     """Clear the mock provider's in-process run store between tests."""
-    from app.adapters.mock_dograh import reset_adapter_singleton, reset_mock_store
-
-    from app.adapters.mock_dograh import set_mock_transcript_base_url
+    from app.adapters.mock_dograh import (
+        reset_adapter_singleton,
+        reset_mock_store,
+        set_mock_transcript_base_url,
+    )
 
     reset_mock_store()
     reset_adapter_singleton()

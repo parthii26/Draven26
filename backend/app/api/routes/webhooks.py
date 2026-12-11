@@ -35,6 +35,7 @@ from sqlalchemy.orm import Session
 from app.config import settings
 from app.db import get_db
 from app.services import events as event_service
+from app.utils.redaction import secret_value
 
 logger = logging.getLogger("draven.webhooks")
 
@@ -53,7 +54,7 @@ def _verify_secret(supplied: str | None) -> bool:
     a genuine Draven call. The mode is logged loudly at startup so it cannot be
     mistaken for a secure configuration.
     """
-    expected = settings.dograh_webhook_secret
+    expected = secret_value(settings.dograh_webhook_secret)
     if not expected:
         return True
     if not supplied:
@@ -133,7 +134,7 @@ async def receive_dograh_webhook(
 def webhook_health() -> dict:
     return {
         "receiver": "dograh",
-        "secret_configured": bool(settings.dograh_webhook_secret),
+        "secret_configured": bool(secret_value(settings.dograh_webhook_secret)),
         "trusts_payload_content": False,
         "max_bytes": event_service.MAX_EVENT_BYTES,
     }
