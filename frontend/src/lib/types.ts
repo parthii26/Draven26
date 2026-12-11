@@ -44,6 +44,7 @@ export type CallStatus =
   | "cancelled"
   | "callback_requested"
   | "ai_processing_withdrawn"
+  | "incomplete"
   | "not_interested"
   | "do_not_contact";
 
@@ -66,6 +67,7 @@ export const TERMINAL_CALL_STATUSES: CallStatus[] = [
   "cancelled",
   "callback_requested",
   "ai_processing_withdrawn",
+  "incomplete",
   "not_interested",
   "do_not_contact",
 ];

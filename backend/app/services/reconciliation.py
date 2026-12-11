@@ -27,6 +27,7 @@ was withdrawn, no transcript and no answers are stored at all.
 
 from __future__ import annotations
 
+import json
 import logging
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -36,20 +37,21 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.adapters.base import EngineRunSnapshot, EngineUnavailable
+from app.adapters.dograh_boundary import redact_payload
 from app.domain_enums import (
     ANSWER_PRODUCING_OUTCOMES,
     AiDisclosureStatus,
     CallOutcome,
     CallStatus,
     ExtractionState,
-    PermissionStatus,
     ReconciliationState,
     RecordingStatus,
     RecruitmentStatus,
-    TranscriptState,
+    ScreeningReviewState,
 )
 from app.models import Application, Call, Candidate, ScreeningQuestion
 from app.services import audit, call_lifecycle, extraction, transcripts
+from app.services.withdrawal import WithdrawalResult
 from app.services.applications import change_status
 from app.schemas.candidates import StatusChangeRequest
 
@@ -64,12 +66,15 @@ logger = logging.getLogger("draven.reconciliation")
 #: "needs human review" or record what the candidate themselves said.
 OUTCOME_TO_RECRUITMENT: dict[CallOutcome, RecruitmentStatus] = {
     CallOutcome.SCREENING_COMPLETED: RecruitmentStatus.HR_REVIEW_PENDING,
-    CallOutcome.PARTIAL_SCREENING: RecruitmentStatus.HR_REVIEW_PENDING,
     CallOutcome.CANDIDATE_NOT_INTERESTED: RecruitmentStatus.NOT_INTERESTED,
     CallOutcome.CALL_BACK_REQUESTED: RecruitmentStatus.CALL_BACK_REQUESTED,
     CallOutcome.NO_ANSWER: RecruitmentStatus.NO_ANSWER,
     CallOutcome.BUSY: RecruitmentStatus.BUSY,
     CallOutcome.FAILED: RecruitmentStatus.CALL_FAILED,
+    # An INCOMPLETE *call* (the provider never reported a usable result) is a
+    # technical dead end, like a failure. An INCOMPLETE *screening* is a partial
+    # screening and routes to human review via PARTIAL_SCREENING above.
+    CallOutcome.PARTIAL_SCREENING: RecruitmentStatus.HR_REVIEW_PENDING,
     CallOutcome.CANCELLED: RecruitmentStatus.CALL_FAILED,
     # Withdrawal is not a hiring signal. Route to human review so HR can decide
     # what to do next; never auto-mark do-not-contact.
@@ -240,88 +245,37 @@ def _apply_application_status(
 
 
 def _apply_withdrawal(
-    db: Session, call: Call, snapshot: EngineRunSnapshot, *, source: str
-) -> None:
-    """Enforce the consent-withdrawal policy on a reconciled call."""
-    now = _utcnow()
+    db: Session,
+    call: Call,
+    snapshot: EngineRunSnapshot,
+    *,
+    source: str,
+    adapter=None,
+) -> "WithdrawalResult":
+    """Enforce the approved consent-withdrawal policy on a reconciled call.
 
-    if call.ai_permission_withdrawn_at is None:
-        call.ai_permission_withdrawn_at = now
+    The policy itself lives in :mod:`app.services.withdrawal` so that the worker,
+    the reconciler and the API all apply exactly one sequence. This wrapper only
+    supplies the things reconciliation knows: the canonical snapshot and the
+    adapter that may be able to stop the call at source.
+    """
+    from app.services.withdrawal import withdraw_ai_processing
 
-    # Record the withdrawal on the *candidate*, not only on the call. The call row
-    # says what happened in one conversation; the candidate row is what the consent
-    # gate reads before the next one. Without this the call is marked withdrawn but
-    # the next call is still allowed — the exact failure Part C forbids.
-    #
-    # The three permissions stay separate: this changes AI-processing permission
-    # only. Contact permission and Do Not Contact are untouched.
-    candidate = db.get(Candidate, call.candidate_id) if call.candidate_id else None
-    if candidate is not None:
-        previous = candidate.ai_processing_permission
-        if previous != PermissionStatus.WITHDRAWN.value:
-            candidate.ai_processing_permission = PermissionStatus.WITHDRAWN.value
-            audit.record_audit(
-                db,
-                entity_type="candidate",
-                entity_id=candidate.id,
-                action="candidate.ai_permission_withdrawn",
-                change_summary={
-                    "ai_processing_permission": {
-                        "from": previous,
-                        "to": PermissionStatus.WITHDRAWN.value,
-                    },
-                    "source_call_id": {"from": None, "to": call.id},
-                },
-                entity_label=candidate.full_name,
-                actor="candidate",
-            )
-
-    call.ai_disclosure_status = AiDisclosureStatus.DECLINED.value
-
-    # 1. No transcript retained. 2. No answers retained.
-    removed = extraction.purge_answers(db, call.id)
-    call.transcript_state = TranscriptState.SKIPPED.value
-    call.transcript = None
-    call.transcript_turns = []
-    call.transcript_path = None
-    call.extraction_state = ExtractionState.SKIPPED.value
-
-    # 3. Strip transient processing buffers and any artifact directory, so no
-    #    pre-withdrawal working copy survives on disk.
-    from app.services import storage
-
-    storage.delete_call_artifacts(call.id)
-
-    # 4. Recording can never exist, but state it explicitly rather than leaving
-    #    a stale value.
-    call.recording_status = RecordingStatus.DISABLED.value
-    call.recording_path = None
-
-    # 5. Cancel any outstanding work for this call.
-    from app.services import call_jobs as job_service
-
-    job_service.cancel_jobs_for_call(db, call.id, reason="AI permission withdrawn")
-
-    audit.record_audit(
-        db,
-        entity_type="call",
-        entity_id=call.id,
-        action="call.ai_permission_withdrawn",
-        change_summary={
-            "ai_processing_permission": {
-                "from": call.ai_processing_permission_snapshot,
-                "to": PermissionStatus.WITHDRAWN.value,
-            },
-            "transcript_retained": {"from": None, "to": False},
-            "answers_purged": {"from": None, "to": removed},
-            "source": {"from": None, "to": source},
-            "do_not_contact_set": {"from": None, "to": False},
-        },
-        entity_label=f"call {call.id}",
-        actor="candidate",
+    detail = (
+        "The provider reported withdrawal, but no termination action is "
+        "available for this run."
     )
+    if adapter is not None and snapshot.external_call_id:
+        detail = ""
 
-    db.flush()
+    return withdraw_ai_processing(
+        db,
+        call,
+        adapter=adapter,
+        source=source,
+        reason="Candidate withdrew AI-processing permission during the call.",
+        termination_detail=detail,
+    )
 
 
 # --------------------------------------------------------------------- #
@@ -404,29 +358,76 @@ def reconcile_call(
             applied=False, retryable=True, reason="The provider result is not available yet."
         )
 
-    if not snapshot.resolved:
-        call.reconciliation_state = ReconciliationState.PENDING.value
+    # ---- 3b. The run must belong to this call *and* this candidate. --
+    #
+    # A run-id match is not enough on its own. A misconfigured provider (or a
+    # stale identifier) could return a run whose ``initial_context`` names a
+    # different ``draven_call_id``. Applying it would write one candidate's
+    # transcript and answers onto another candidate's application — the single
+    # worst failure this system could have. The provider echoes the value Draven
+    # sent, so a mismatch is conclusive and is refused, not merged.
+    #
+    # Checked only once the snapshot is resolved: an unfinished run carries no
+    # usable content, so there is nothing to misdirect yet.
+    identity_refusal = _verify_run_identity(call, snapshot)
+    if identity_refusal is not None:
+        audit.record_audit(
+            db,
+            entity_type="call",
+            entity_id=call.id,
+            action="call.reconcile_rejected",
+            change_summary={
+                "reason": {"from": None, "to": identity_refusal},
+                "supplied_run_id_hash": {"from": None, "to": _hash(run_id)},
+            },
+            entity_label=f"call {call.id}",
+            actor=actor,
+        )
         db.flush()
         return ReconcileResult(
-            applied=False, retryable=True, reason="The canonical result is unresolved."
+            applied=False,
+            retryable=False,
+            reason=identity_refusal,
+        )
+
+    if not snapshot.resolved:
+        # ``resolved is False`` after a successful fetch means the run has not
+        # finished. That is *not* a failure: the provider is mid-call and Draven
+        # must retry. Concluding anything here would drop a live conversation.
+        call.reconciliation_state = ReconciliationState.PENDING.value
+        audit.record_audit(
+            db,
+            entity_type="call",
+            entity_id=call.id,
+            action="call.reconcile_pending",
+            change_summary={
+                "reason": {"from": None, "to": "the provider run has not finished"},
+                "provider_signal": {"from": None, "to": snapshot.source[:120]},
+            },
+            entity_label=f"call {call.id}",
+            actor=actor,
+        )
+        db.flush()
+        return ReconcileResult(
+            applied=False,
+            retryable=True,
+            reason="The provider run has not finished; it will be reconciled again.",
         )
 
     # ---- 4. Withdrawal short-circuits everything. --------------------
+    #
+    # ``withdraw_ai_processing`` owns the whole policy — erasure, cancellation,
+    # the termination request, the permission record, the state transition and
+    # the audit event — so that the worker and the reconciler cannot drift apart
+    # on the most safety-critical path in the system.
     if snapshot.ai_permission_withdrawn:
-        _apply_withdrawal(db, call, snapshot, source=source)
         previous = call.call_status
-        _record_transition(
-            db,
-            call,
-            CallStatus.AI_PROCESSING_WITHDRAWN,
-            source=source,
-            reason="Candidate withdrew AI-processing permission during the call.",
-            actor="candidate",
-        )
-        call.call_outcome = CallOutcome.AI_PROCESSING_WITHDRAWN.value
+        outcome = _apply_withdrawal(db, call, snapshot, source=source, adapter=adapter)
         call.provider_disposition = snapshot.provider_disposition
         call.reconciliation_state = ReconciliationState.CONFIRMED.value
         call.reconciled_at = _utcnow()
+        call.duration_seconds = snapshot.duration_seconds or call.duration_seconds
+        call.ai_disclosure_status = AiDisclosureStatus.DECLINED.value
         _apply_application_status(
             db, call, CallOutcome.AI_PROCESSING_WITHDRAWN, actor=actor
         )
@@ -440,6 +441,10 @@ def reconcile_call(
                 "call_status": {"from": previous, "to": call.call_status},
                 "outcome": {"from": None, "to": call.call_outcome},
                 "answers_stored": {"from": None, "to": 0},
+                "termination_requested": {
+                    "from": None,
+                    "to": outcome.termination.value,
+                },
                 "reason": {"from": None, "to": "ai_processing_withdrawn"},
             },
             entity_label=f"call {call.id}",
@@ -453,6 +458,7 @@ def reconcile_call(
             call_outcome=call.call_outcome,
             transcript_entries=0,
             answers_stored=0,
+            details={"termination": outcome.termination.value},
         )
 
     # ---- 5. Apply the state transition. ------------------------------
@@ -481,6 +487,23 @@ def reconcile_call(
 
     outcome = snapshot.outcome or CallOutcome.PARTIAL_SCREENING
 
+    # ---- 6a. Disclosure gate (fail closed). --------------------------
+    # A screening is only evidence if the candidate knew they were talking to an
+    # AI. When the provider never told us whether disclosure happened, the
+    # conversation still exists and is still worth a human read, but it must not
+    # be recorded as a *completed screening* and must not be routed as a clean
+    # result. Downgrade to PARTIAL_SCREENING and flag the review as blocked.
+    #
+    # This is deliberately a downgrade, never an upgrade: an unproven disclosure
+    # can only make the outcome weaker, so a normaliser bug that returns UNKNOWN
+    # cannot cause a completed screening to be silently trusted.
+    disclosure_proven = snapshot.disclosure_is_proven
+    if outcome is CallOutcome.SCREENING_COMPLETED and not disclosure_proven:
+        outcome = CallOutcome.PARTIAL_SCREENING
+        disclosure_gated = True
+    else:
+        disclosure_gated = False
+
     # Only a call that actually produced a conversation may carry answers. A
     # no-answer, busy or failed call yields no screening rows at all, rather than
     # twelve rows of nulls that would look like a completed screening.
@@ -498,6 +521,17 @@ def reconcile_call(
         extraction.purge_answers(db, call.id)
         call.extraction_state = ExtractionState.SKIPPED.value
         answer_summary = {"state": ExtractionState.SKIPPED.value, "stored": 0}
+
+    # ---- 6b. Record the disclosure gate outcome. ---------------------
+    # ``screening_review_state`` is how the UI and the HR queue learn that this
+    # call's answers exist but cannot be signed off yet.
+    # ``blocked_reason`` is deliberately *not* reused here: it is documented as
+    # "why the backend refused to dial", and a call that ran and then failed its
+    # disclosure gate was not refused. The refusal lives on the API call instead
+    # (``complete_review``), which keeps a historical fact out of a field HR
+    # might read as "this call never happened".
+    if disclosure_gated:
+        call.screening_review_state = ScreeningReviewState.NOT_STARTED.value
 
     # ---- 7. Recording is disabled in M2, unconditionally. ------------
     call.recording_status = RecordingStatus.DISABLED.value
@@ -519,6 +553,15 @@ def reconcile_call(
     call.reconciled_at = _utcnow()
     call.ended_at = call.ended_at or _utcnow()
 
+    # Provenance. The digest proves *which* provider result this row came from;
+    # the snapshot is a diagnostic aid only and is redacted before it is stored,
+    # so a signed download URL never becomes a persisted credential.
+    call.provider_payload_digest = snapshot.provider_payload_digest
+    call.provider_payload_fetched_at = _utcnow()
+    if call.provider_workflow_id is None and snapshot.provider_workflow_id:
+        call.provider_workflow_id = snapshot.provider_workflow_id
+    call.provider_payload_snapshot = _redacted_snapshot(snapshot)
+
     db.flush()
 
     _apply_application_status(db, call, outcome, actor=actor)
@@ -535,11 +578,42 @@ def reconcile_call(
             "answers_stored": {"from": None, "to": answer_summary.get("stored", 0)},
             "transcript_state": {"from": None, "to": transcript_summary.get("state")},
             "source": {"from": None, "to": source},
+            "ai_disclosure_status": {
+                "from": None,
+                "to": snapshot.ai_disclosure_status.value,
+            },
+            "disclosure_gated": {"from": None, "to": disclosure_gated},
         },
         entity_label=f"call {call.id}",
         actor=actor,
     )
     db.flush()
+
+    if disclosure_gated:
+        audit.record_audit(
+            db,
+            entity_type="call",
+            entity_id=call.id,
+            action="call.screening_blocked",
+            change_summary={
+                "reason": {
+                    "from": None,
+                    "to": "AI disclosure was not verified; screening cannot be completed.",
+                },
+                "ai_disclosure_status": {
+                    "from": None,
+                    "to": snapshot.ai_disclosure_status.value,
+                },
+                "provider_outcome": {
+                    "from": None,
+                    "to": (snapshot.outcome or CallOutcome.PARTIAL_SCREENING).value,
+                },
+                "applied_outcome": {"from": None, "to": outcome.value},
+            },
+            entity_label=f"call {call.id}",
+            actor="system",
+        )
+        db.flush()
 
     return ReconcileResult(
         applied=True,
@@ -549,6 +623,75 @@ def reconcile_call(
         answers_stored=int(answer_summary.get("stored", 0)),
         details={"transcript": transcript_summary, "answers": answer_summary},
     )
+
+
+def _redacted_snapshot(snapshot: EngineRunSnapshot) -> Optional[str]:
+    """A small, redacted, JSON-encoded record of what the provider returned.
+
+    Deliberately excludes transcript turns and answers: those are already stored
+    in their own tables, and duplicating candidate speech into a diagnostic blob
+    would double the places a withdrawal has to erase.
+    """
+    if not snapshot.provider_payload_digest and snapshot.source.startswith("mock"):
+        # The mock has no provider payload worth keeping.
+        pass
+    summary = {
+        "source": snapshot.source,
+        "status": snapshot.status.value,
+        "outcome": snapshot.outcome.value if snapshot.outcome else None,
+        "provider_disposition": snapshot.provider_disposition,
+        "duration_seconds": snapshot.duration_seconds,
+        "ai_disclosure_status": snapshot.ai_disclosure_status.value,
+        "ai_permission_withdrawn": snapshot.ai_permission_withdrawn,
+        "failure_reason": snapshot.failure_reason,
+        "provider_workflow_id": snapshot.provider_workflow_id,
+        "echoed_draven_call_id": snapshot.echoed_draven_call_id,
+        "payload_digest": snapshot.provider_payload_digest,
+        "turn_count": len(snapshot.turns),
+        "answer_count": len(snapshot.answers),
+        "recording_available": False,
+        "resolved": snapshot.resolved,
+    }
+    try:
+        return json.dumps(redact_payload(summary), sort_keys=True)
+    except (TypeError, ValueError):  # pragma: no cover - defensive
+        return None
+
+
+def _verify_run_identity(call: Call, snapshot: EngineRunSnapshot) -> Optional[str]:
+    """Return a refusal reason when the run provably belongs to someone else.
+
+    Two checks, both conservative:
+
+    * if the provider echoed a ``draven_call_id``, it must be *this* call;
+    * if the call already stores a workflow id and the run reports a different
+      one, the run came from another workflow.
+
+    An **absent** echo is not a refusal. Dograh's documented payload does contain
+    ``initial_context``, but a future provider may not echo it, and refusing every
+    call on that basis would be worse than the risk it removes. The check is a
+    corroboration when evidence exists, not a requirement.
+    """
+    echoed = snapshot.echoed_draven_call_id
+    if echoed is not None and call.id is not None and int(echoed) != int(call.id):
+        return (
+            "The provider run belongs to a different call; its echoed "
+            "draven_call_id does not match this call."
+        )
+
+    stored_workflow = getattr(call, "provider_workflow_id", None)
+    reported_workflow = snapshot.provider_workflow_id
+    if (
+        stored_workflow
+        and reported_workflow
+        and str(stored_workflow) != str(reported_workflow)
+    ):
+        return (
+            "The provider run belongs to a different workflow than the one this "
+            "call was dialled with."
+        )
+
+    return None
 
 
 def _hash(value: str) -> str:

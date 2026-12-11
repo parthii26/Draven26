@@ -114,16 +114,21 @@ def decide(current: object, requested: CallStatus | str) -> TransitionDecision:
         # A call that has not yet been dialled cannot "complete". Allowing it would
         # let a stray duplicate event or a mis-wired reconciler mark a queued call
         # as finished, which would silently skip the conversation altogether.
+        #
+        # ``incomplete`` is in the same group: it is the other outcome that
+        # implies a conversation happened, so a never-dialled call can reach
+        # neither. ``failed`` is deliberately *not* restricted — an unreachable
+        # provider must still be able to fail a queued call eventually.
         if (
             current_status in PRECONNECT_CALL_STATUSES
-            and requested_status is CallStatus.COMPLETED
+            and requested_status in {CallStatus.COMPLETED, CallStatus.INCOMPLETE}
         ):
             return TransitionDecision(
                 allowed=False,
                 changed=False,
                 reason=(
                     f"'{current_status.value}' has not been connected, so it cannot "
-                    "reach 'completed'."
+                    f"reach '{requested_status.value}'."
                 ),
             )
         return TransitionDecision(

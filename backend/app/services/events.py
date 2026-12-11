@@ -278,11 +278,23 @@ def ingest_notification(
         db.flush()
     except IntegrityError:
         # A duplicate delivery. Record it, but never queue work for it.
+        #
+        # The bookkeeping row must use a key that is unique *per delivery*, not
+        # per payload. A deterministic key (``#dup-<hash>``) collides with itself
+        # on the **second** repeat: the first duplicate is stored, the next one
+        # hits the same key and raises an uncaught IntegrityError, which surfaces
+        # as HTTP 500 to the provider. Real providers retry on 5xx, so that turned
+        # a harmless repeat notification into a retry storm. Including the
+        # timestamp makes each duplicate its own row.
         db.rollback()
+
+        stamp = datetime.now(timezone.utc).strftime("%Y%m%d%H%M%S%f")
+        event_key = f"{key}#dup-{digest[:12]}-{stamp}"
+
         duplicate = CallEvent(
             call_id=call.id,
             provider=provider,
-            event_key=f"{key}#dup-{digest[:12]}",
+            event_key=event_key,
             event_type=event_type,
             payload_hash=digest,
             signature_valid=True,
@@ -292,7 +304,25 @@ def ingest_notification(
             raw_body=_safe_body(body),
         )
         db.add(duplicate)
-        db.flush()
+        try:
+            db.flush()
+        except IntegrityError:  # pragma: no cover - same-microsecond collision
+            # Two simultaneous deliveries in the same microsecond. The payload is
+            # already recorded; swallowing this keeps the receiver returning 2xx,
+            # which is the correct answer either way: the event was seen.
+            db.rollback()
+            logger.info(
+                "Concurrent duplicate webhook for call %s (%s); ignored",
+                call.id,
+                event_type,
+            )
+            return IngestOutcome(
+                event_id=None,
+                accepted=True,
+                duplicate=True,
+                reason="Duplicate delivery ignored.",
+                call_id=call.id,
+            )
         record_audit(
             db,
             entity_type="call",

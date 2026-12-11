@@ -150,6 +150,25 @@ class CallOut(ORMModel):
     ai_permission_withdrawn_at: Optional[datetime] = None
     blocked_reason: Optional[str] = None
     attempts: int = 0
+
+    # ---- M2.5 provider identity & provenance (read-only) ----
+    provider_workflow_id: Optional[str] = Field(
+        default=None,
+        description=(
+            "The provider's workflow id, stored at dial time. Required to "
+            "address the documented run-details route "
+            "(/workflow/{workflow_id}/runs/{run_id})."
+        ),
+    )
+    provider_payload_digest: Optional[str] = Field(
+        default=None,
+        description=(
+            "SHA-256 of the canonical provider payload this result was derived "
+            "from. Proves a stored screening corresponds to exactly one provider "
+            "response."
+        ),
+    )
+    provider_payload_fetched_at: Optional[datetime] = None
     dial_may_have_happened: bool = Field(
         default=False,
         description=(

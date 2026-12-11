@@ -7,31 +7,43 @@ settled, tested and reviewed *now*, without any of it being reachable. Nothing
 here performs I/O. ``http_transport`` is supplied by the caller and is never
 constructed here, so importing this module cannot open a socket.
 
-Why define it at all
---------------------
-Two things are expensive to retrofit later and cheap to fix now:
+M2.5 — provider fidelity
+------------------------
+M2.4's audit found that the boundary was written against an *imagined* response
+shape. Dograh's documented run payload nests the call status inside
+``gathered_context``, puts duration inside ``cost_info``, and offers the
+transcript through a ``transcript_url`` rather than an inline array. Parsing the
+old shape meant every real call would have been recorded as ``FAILED`` with a
+zero duration and no turns.
 
-1. **Response normalisation.** Dograh's status vocabulary is a superset of
-   Draven's, and its post-call payload nests extracted values under
-   ``gathered_context``. Mapping that onto :class:`EngineRunSnapshot` is pure
-   logic and can be exhaustively tested against fixtures with no network.
-2. **The URL contract.** The endpoint a reconciler calls must be built from a
-   *fixed configured base URL* plus a validated run id — never from a value that
-   arrived in a webhook body. Encoding that rule here means a future
-   implementation cannot accidentally fetch an attacker-supplied URL.
+This module now parses the **documented** shape, and is tested against fixtures
+built from it. It still cannot talk to a provider: the mapping is pure logic.
+
+Two rules that decide the design
+--------------------------------
+1. **Fail closed.** A missing or malformed disclosure field becomes ``UNKNOWN``,
+   never ``DISCLOSED``. A call is not recorded as disclosed because the provider
+   stayed silent.
+2. **Never invent a terminal state.** A run that has not finished is *unresolved*
+   (the caller retries), and a run that finished without a usable terminal signal
+   is ``INCOMPLETE`` — not ``FAILED``. Only an explicit provider signal produces
+   ``FAILED``.
 
 Security rules encoded below
 ----------------------------
-* ``build_run_url`` accepts only an integer run id and a base URL taken from
-  configuration. It rejects anything that could escape the path.
-* ``normalise_run`` never invents a status: an unrecognised provider status maps
-  to ``FAILED`` and records the raw value, never to ``COMPLETED``.
+* ``build_run_url`` / ``build_trigger_url`` are the only places a provider URL is
+  built, from a configured base plus validated identifiers.
+* ``validate_transcript_url`` refuses anything that is not HTTPS, not on the
+  configured allow-list, or carrying credentials — see
+  :mod:`app.adapters.transcript_fetch` for the fetching half.
 * ``normalise_run`` never invents an answer: a missing extraction key becomes
   ``answer=None``.
 """
 
 from __future__ import annotations
 
+import hashlib
+import json
 import re
 from typing import Any, Callable, Mapping, Optional, Protocol, Sequence
 
@@ -54,15 +66,33 @@ DOGRAH_PROVIDER = "dograh"
 #: URL is built, so the path cannot be redirected.
 _RUN_ID_PATTERN = re.compile(r"^[0-9]{1,19}$")
 
-#: Provider statuses → Draven call states. Anything absent maps to FAILED.
+#: Workflow ids are integers in the run-details path.
+_WORKFLOW_ID_PATTERN = re.compile(r"^[0-9]{1,19}$")
+
+#: Trigger UUIDs are opaque provider identifiers. Deliberately *not* digits-only:
+#: imposing an integer format on a UUID would reject every valid value (the M2.4
+#: audit flagged the mirror-image mistake of loosening the run-id rule).
+_UUID_PATTERN = re.compile(r"^[A-Za-z0-9_-]{1,128}$")
+
+#: Provider statuses → Draven call states.
+#:
+#: ``pending`` was missing before M2.5 and fell through to ``FAILED``. It is
+#: Dograh's *first* documented run state, so the omission alone would have made
+#: every freshly created run look like a failure.
 _STATUS_MAP: Mapping[str, CallStatus] = {
+    "initialized": CallStatus.INITIATING,
     "initiated": CallStatus.INITIATING,
+    "pending": CallStatus.QUEUED,
     "queued": CallStatus.QUEUED,
     "ringing": CallStatus.RINGING,
     "answered": CallStatus.ANSWERED,
+    "running": CallStatus.IN_PROGRESS,
     "in-progress": CallStatus.IN_PROGRESS,
     "in_progress": CallStatus.IN_PROGRESS,
     "completed": CallStatus.COMPLETED,
+    # Dograh reports a finished-but-unclassified run as "incomplete". It is a
+    # different situation from a failure and must not be collapsed into one.
+    "incomplete": CallStatus.INCOMPLETE,
     "busy": CallStatus.BUSY,
     "no-answer": CallStatus.NO_ANSWER,
     "no_answer": CallStatus.NO_ANSWER,
@@ -95,11 +125,43 @@ _DISPOSITION_MAP: Mapping[str, CallOutcome] = {
 #: Disposition used when the provider reports something Draven does not know.
 UNMAPPED_DISPOSITION_OUTCOME = CallOutcome.PARTIAL_SCREENING
 
+#: Keys that must never be persisted verbatim from a provider payload: they can
+#: carry a bearer token in a download URL or a signed query string.
+_REDACT_KEY_PATTERN = re.compile(
+    r"token|secret|key|password|signature|credential|authorization", re.IGNORECASE
+)
+
+#: Provider field names that mean "the candidate revoked AI permission".
+_WITHDRAWAL_KEYS = (
+    "ai_permission_withdrawn",
+    "ai_permission_revoked",
+    "consent_withdrawn",
+    "ai_processing_withdrawn",
+)
+
+#: Provider field names that carry an explicit disclosure status string.
+_DISCLOSURE_STATUS_KEYS = (
+    "ai_disclosure_status",
+    "disclosure_status",
+    "ai_disclosure",
+)
+
+#: Map a *provider* disclosure vocabulary onto Draven's. Only the positive
+#: values are trusted; anything else lands on ``UNKNOWN``.
+_DISCLOSURE_MAP: Mapping[str, AiDisclosureStatus] = {
+    "disclosed": AiDisclosureStatus.DISCLOSED,
+    "acknowledged": AiDisclosureStatus.ACKNOWLEDGED,
+    "acknowledged_by_candidate": AiDisclosureStatus.ACKNOWLEDGED,
+    "declined": AiDisclosureStatus.DECLINED,
+    "refused": AiDisclosureStatus.DECLINED,
+    "pending": AiDisclosureStatus.PENDING,
+}
+
 
 class HttpTransport(Protocol):
     """The minimal HTTP surface this boundary needs.
 
-    A live adapter supplies ``httpx``-backed implementation. Tests supply a
+    A live adapter supplies an ``httpx``-backed implementation. Tests supply a
     recording fake. Nothing in this module constructs one.
     """
 
@@ -114,36 +176,160 @@ class HttpTransport(Protocol):
         """GET JSON, returning ``(status_code, decoded_body)``."""
 
 
-def build_run_url(base_url: str, run_id: str | int) -> str:
+# ===================================================================== #
+# Nested accessors — the M2.5 fix
+# ===================================================================== #
+def _mapping(value: Any) -> Mapping[str, Any]:
+    """Return ``value`` when it is a mapping, else an empty one.
+
+    Every nested read goes through this, so a payload that sends ``null``, a
+    string or a list where an object was documented degrades to "field absent"
+    instead of raising deep inside normalisation.
+    """
+    return value if isinstance(value, Mapping) else {}
+
+
+def gathered_context(payload: Mapping[str, Any]) -> Mapping[str, Any]:
+    """The documented home of a run's extracted values and call status."""
+    return _mapping(payload.get("gathered_context"))
+
+
+def cost_info(payload: Mapping[str, Any]) -> Mapping[str, Any]:
+    """The documented home of a run's duration and cost breakdown."""
+    return _mapping(payload.get("cost_info"))
+
+
+def initial_context(payload: Mapping[str, Any]) -> Mapping[str, Any]:
+    """What Draven sent at dial time, echoed back by the provider."""
+    return _mapping(payload.get("initial_context"))
+
+
+# ===================================================================== #
+# URL construction
+# ===================================================================== #
+def build_run_url(base_url: str, workflow_id: str | int, run_id: str | int) -> str:
     """Build the canonical run-details URL.
 
-    ``run_id`` must be an integer (or a string of digits). This is the single
-    place a provider URL is constructed, and it cannot be influenced by a webhook
-    body: the caller passes the run id it *already stored* against a Draven call,
-    never a value read from a notification.
+    Documented route::
+
+        GET /api/v1/workflow/{workflow_id}/runs/{run_id}
+
+    Both path parameters are integers. M2.4 shipped a URL with no workflow id at
+    all, so a real fetch could only ever have returned 404/422.
+
+    ``run_id`` and ``workflow_id`` must be plain integers, and ``base_url`` comes
+    from configuration — never from a webhook body — so the path cannot be
+    redirected.
     """
     if not base_url:
         raise EngineRejected("Provider base URL is not configured.")
+
+    workflow = str(workflow_id).strip()
+    if not _WORKFLOW_ID_PATTERN.match(workflow):
+        raise EngineRejected(
+            "Provider workflow id must be a plain integer.",
+            detail=f"rejected_workflow:{workflow_id!r}",
+        )
+
     candidate = str(run_id).strip()
     if not _RUN_ID_PATTERN.match(candidate):
         raise EngineRejected(
-            "Provider run id must be a plain integer.", detail=f"rejected:{run_id!r}"
+            "Provider run id must be a plain integer.",
+            detail=f"rejected_run:{run_id!r}",
         )
-    return f"{base_url.rstrip('/')}/api/v1/workflow/runs/{candidate}"
+
+    return (
+        f"{base_url.rstrip('/')}/api/v1/workflow/{workflow}/runs/{candidate}"
+    )
 
 
-def build_trigger_url(base_url: str) -> str:
-    """Where a future adapter would POST to start an outbound run."""
+def build_trigger_url(base_url: str, trigger_uuid: str) -> str:
+    """Build the outbound-trigger URL.
+
+    Documented route::
+
+        POST /api/v1/public/agent/workflow/{workflow_uuid}
+
+    ``workflow_uuid`` is the workflow's **Agent UUID**. It is *not* the API
+    Trigger node UUID — Dograh exposes ``/public/agent/{uuid}`` for that, and the
+    two are explicitly not interchangeable.
+
+    The UUID is validated for shape but not restricted to digits: it is an opaque
+    identifier.
+    """
     if not base_url:
         raise EngineRejected("Provider base URL is not configured.")
-    return f"{base_url.rstrip('/')}/api/v1/public/agent/workflow"
+    candidate = str(trigger_uuid or "").strip()
+    if not candidate:
+        raise EngineRejected(
+            "Provider trigger UUID is not configured.",
+            detail="missing_trigger_uuid",
+        )
+    if not _UUID_PATTERN.match(candidate):
+        raise EngineRejected(
+            "Provider trigger UUID has an unexpected format.",
+            detail=f"rejected_uuid:{candidate[:24]!r}",
+        )
+    return f"{base_url.rstrip('/')}/api/v1/public/agent/workflow/{candidate}"
+
+
+def build_initiate_body(
+    request: InitiateCallRequest,
+    *,
+    telephony_configuration_id: Optional[int] = None,
+    from_phone_number_id: Optional[int] = None,
+) -> dict[str, Any]:
+    """The payload a future adapter would send to the trigger endpoint.
+
+    Only the first name, job title, question texts and Draven's own call id.
+    Deliberately excludes compensation expectations, HR notes, the full candidate
+    record and any other candidate's data.
+
+    ``telephony_configuration_id`` and ``from_phone_number_id`` are included when
+    configured. Omitting them is not a validation error — the provider falls back
+    to the organisation default — but it silently changes which caller ID the
+    candidate sees, so an adapter must pass them deliberately.
+    """
+    body: dict[str, Any] = {
+        "phone_number": request.candidate_phone,
+        "initial_context": {
+            "draven_call_id": request.draven_call_id,
+            "candidate_first_name": request.candidate_first_name,
+            "job_title": request.job_title,
+            "question_keys": [str(q.get("field_key", "")) for q in request.questions],
+        },
+    }
+    if telephony_configuration_id is not None:
+        body["telephony_configuration_id"] = int(telephony_configuration_id)
+    if from_phone_number_id is not None:
+        body["from_phone_number_id"] = int(from_phone_number_id)
+    return body
+
+
+# ===================================================================== #
+# Status / disposition mapping
+# ===================================================================== #
+def map_provider_status(raw: Any) -> Optional[CallStatus]:
+    """Map a provider status string, or ``None`` when there is no usable signal.
+
+    ``None`` is meaningful: it says "the provider did not tell us", which
+    :func:`determine_status` turns into *unresolved* or ``INCOMPLETE`` rather
+    than guessing ``FAILED``.
+    """
+    if not isinstance(raw, str):
+        return None
+    return _STATUS_MAP.get(raw.strip().lower())
 
 
 def map_status(raw: Optional[str]) -> CallStatus:
-    """Map a provider status onto a Draven state. Unknown → FAILED."""
-    if not raw:
-        return CallStatus.FAILED
-    return _STATUS_MAP.get(str(raw).strip().lower(), CallStatus.FAILED)
+    """Map a provider status onto a Draven state, defaulting to ``FAILED``.
+
+    Retained for callers that require a concrete state. ``normalise_run`` no
+    longer uses it as a default: treating "no status" as ``FAILED`` is exactly
+    the bug M2.5 fixes. Use :func:`map_provider_status` when absence matters.
+    """
+    mapped = map_provider_status(raw)
+    return mapped if mapped is not None else CallStatus.FAILED
 
 
 def map_disposition(raw: Optional[str]) -> CallOutcome:
@@ -152,37 +338,292 @@ def map_disposition(raw: Optional[str]) -> CallOutcome:
     Unknown dispositions become ``PARTIAL_SCREENING`` (human review) — never
     ``SCREENING_COMPLETED``.
     """
-    if not raw:
+    if not isinstance(raw, str) or not raw.strip():
         return UNMAPPED_DISPOSITION_OUTCOME
-    return _DISPOSITION_MAP.get(str(raw).strip().lower(), UNMAPPED_DISPOSITION_OUTCOME)
+    return _DISPOSITION_MAP.get(raw.strip().lower(), UNMAPPED_DISPOSITION_OUTCOME)
 
 
-def _turns_from_payload(payload: Mapping[str, Any]) -> list[EngineTurn]:
+def determine_status(
+    payload: Mapping[str, Any],
+) -> tuple[Optional[CallStatus], str]:
+    """Work out the run's state from the documented fields.
+
+    Returns ``(status, reason)``. A non-final status means **the run has not
+    finished**: the caller must retry rather than apply anything. ``None`` is
+    returned only when there is no usable signal at all.
+
+    Precedence, and why:
+
+    1. ``gathered_context.call_status`` — the documented location. A final value
+       wins outright.
+    2. A non-final value (``pending`` / ``in_progress``) means the run is still
+       going → unresolved, *unless* ``is_completed`` contradicts it.
+    3. No usable status but ``is_completed`` is True → ``INCOMPLETE``. The run
+       ended and the provider never said how; that is not a failure.
+    4. Nothing usable → unresolved.
+    """
+    gathered = gathered_context(payload)
+    raw_status = gathered.get("call_status")
+    if raw_status is None:
+        raw_status = payload.get("call_status")
+    if raw_status is None:
+        raw_status = payload.get("status")
+
+    mapped = map_provider_status(raw_status)
+    completed_flag = payload.get("is_completed")
+
+    if mapped is not None:
+        if mapped.is_final:
+            return mapped, f"provider-status:{raw_status}"
+        # Active status. ``is_completed`` true alongside an active status is a
+        # contradiction; the completion flag is the weaker claim, so trust that
+        # the run finished but treat the result as unusable.
+        if completed_flag is True:
+            return (
+                CallStatus.INCOMPLETE,
+                f"contradictory:status={raw_status},is_completed=true",
+            )
+        # Return the mapped *active* state so observability is accurate (a
+        # ``pending`` run is reported as queued, not as an opaque placeholder).
+        # The caller decides what to do with it; ``resolved`` is what governs
+        # whether anything is applied, and placeholders never are.
+        return mapped, f"in-progress:{raw_status}"
+
+    if isinstance(raw_status, str) and raw_status.strip():
+        # A status the provider sent but Draven does not recognise. If the run
+        # also says it finished, this is an unclassifiable result, not a failure.
+        if completed_flag is True:
+            return CallStatus.INCOMPLETE, f"unrecognised-status:{raw_status}"
+        return None, f"unrecognised-status-in-progress:{raw_status}"
+
+    if completed_flag is True:
+        return CallStatus.INCOMPLETE, "completed-without-status"
+
+    return None, "no-status"
+
+
+# ===================================================================== #
+# Disclosure — fail closed
+# ===================================================================== #
+def determine_disclosure(payload: Mapping[str, Any]) -> AiDisclosureStatus:
+    """Read the AI-disclosure signal, failing closed.
+
+    Only an explicit, positive value yields ``DISCLOSED`` or ``ACKNOWLEDGED``.
+    Everything else — a missing field, a malformed value, an explicit negative —
+    yields ``UNKNOWN``. M2.4 defaulted the missing case to ``DISCLOSED``, which
+    made the ledger assert an event nobody had observed.
+
+    Dograh's documented run payload has **no disclosure field at all**, so on
+    real traffic this returns ``UNKNOWN`` for every call. That is the honest
+    answer; see ``M2_5_CONSENT_WITHDRAWAL_DESIGN.md`` for what a workflow must
+    emit to prove disclosure.
+    """
+    gathered = gathered_context(payload)
+
+    for source in (gathered, payload):
+        for key in _DISCLOSURE_STATUS_KEYS:
+            if key not in source:
+                continue
+            value = source.get(key)
+            if isinstance(value, bool):
+                # ``ai_disclosure: true`` is a positive claim; ``false`` is a
+                # negative one. Neither is a *verified* enum value, so a bare
+                # boolean can promote to DISCLOSED but never to a failure state.
+                return (
+                    AiDisclosureStatus.DISCLOSED
+                    if value
+                    else AiDisclosureStatus.UNKNOWN
+                )
+            if isinstance(value, str):
+                mapped = _DISCLOSURE_MAP.get(value.strip().lower())
+                if mapped is not None:
+                    return mapped
+                return AiDisclosureStatus.UNKNOWN
+
+    # An explicit "was the disclosure delivered" flag, when present.
+    for source in (gathered, payload):
+        for flag in ("ai_disclosure_delivered", "disclosure_delivered"):
+            if flag in source:
+                return (
+                    AiDisclosureStatus.DISCLOSED
+                    if source.get(flag) is True
+                    else AiDisclosureStatus.UNKNOWN
+                )
+
+    return AiDisclosureStatus.UNKNOWN
+
+
+def determine_withdrawal(payload: Mapping[str, Any]) -> bool:
+    """Whether the provider explicitly reported a withdrawal of AI permission.
+
+    Only an explicit truthy signal counts. Absence is **not** evidence of
+    consent and is also not evidence of withdrawal — it is merely unknown, which
+    is why the design note exists rather than a guess here.
+    """
+    for source in (gathered_context(payload), payload):
+        for key in _WITHDRAWAL_KEYS:
+            if source.get(key) is True:
+                return True
+        permission = source.get("ai_processing_permission")
+        if isinstance(permission, str) and permission.strip().lower() in {
+            "withdrawn",
+            "revoked",
+        }:
+            return True
+    return False
+
+
+# ===================================================================== #
+# Transcript turns
+# ===================================================================== #
+#: Speaker spellings a provider may use, mapped onto Draven's vocabulary.
+_SPEAKER_ALIASES: Mapping[str, str] = {
+    "ai_agent": "ai_agent",
+    "agent": "ai_agent",
+    "assistant": "ai_agent",
+    "bot": "ai_agent",
+    "ai": "ai_agent",
+    "system": "system",
+    "candidate": "candidate",
+    "user": "candidate",
+    "human": "candidate",
+    "caller": "candidate",
+}
+
+
+def _speaker(raw: Any) -> str:
+    text = str(raw or "").strip().lower().replace("-", "_")
+    return _SPEAKER_ALIASES.get(text, "system")
+
+
+def _coerce_turn(item: Any, position: int) -> Optional[EngineTurn]:
+    """Turn one provider transcript entry into an :class:`EngineTurn`."""
+    if not isinstance(item, Mapping):
+        return None
+
+    text = item.get("text")
+    if text is None:
+        # Some providers use ``content`` for the utterance.
+        text = item.get("content")
+    text = str(text or "").strip()
+    if not text:
+        return None
+
+    try:
+        index = int(item.get("index", position))
+    except (TypeError, ValueError):
+        index = position
+
+    try:
+        at_seconds = float(item.get("at_seconds") or item.get("start") or 0.0)
+    except (TypeError, ValueError):
+        at_seconds = 0.0
+
+    return EngineTurn(
+        index=index,
+        speaker=_speaker(item.get("speaker") or item.get("role")),
+        text=text,
+        at_seconds=at_seconds,
+    )
+
+
+def turns_from_payload(payload: Mapping[str, Any]) -> list[EngineTurn]:
     """Normalise a provider transcript into ordered turns.
 
-    Accepts a list under ``transcript`` or ``turns``. Unknown shapes yield an
-    empty list rather than a fabricated conversation.
+    Accepts, in order of preference:
+
+    * a list under ``transcript`` or ``turns`` (inline providers, and Draven's
+      own mock),
+    * a nested ``{"turns": [...]}`` object under either key,
+    * a plain string under ``transcript_text`` / ``transcript``, split by line.
+
+    A ``transcript_url`` is deliberately **not** followed here: normalisation is
+    a pure function, and fetching is a security-sensitive operation that lives in
+    :mod:`app.adapters.transcript_fetch`. If only a URL is present, this returns
+    no turns and the caller decides whether to fetch.
+
+    Unknown shapes yield an empty list rather than a fabricated conversation.
     """
-    raw_turns = payload.get("transcript") or payload.get("turns") or []
-    if not isinstance(raw_turns, Sequence):
-        return []
+    raw_turns: Any = payload.get("transcript")
+    # A plain string *is* a valid transcript representation, so it must not be
+    # discarded here in favour of ``turns``.
+    if not isinstance(raw_turns, (list, tuple, Mapping, str)):
+        raw_turns = payload.get("turns")
+
+    if isinstance(raw_turns, Mapping):
+        raw_turns = raw_turns.get("turns")
 
     turns: list[EngineTurn] = []
-    for position, item in enumerate(raw_turns):
-        if not isinstance(item, Mapping):
+    if isinstance(raw_turns, (list, tuple)):
+        for position, item in enumerate(raw_turns):
+            turn = _coerce_turn(item, position)
+            if turn is not None:
+                turns.append(turn)
+        return sorted(turns, key=lambda turn: turn.index)
+
+    if isinstance(raw_turns, str) and raw_turns.strip():
+        cleaned = raw_turns.strip()
+        # A JSON-encoded transcript is a documented provider habit.
+        if cleaned[:1] in "[{":
+            try:
+                decoded = json.loads(cleaned)
+            except (ValueError, TypeError):
+                decoded = None
+            if isinstance(decoded, list):
+                for position, item in enumerate(decoded):
+                    turn = _coerce_turn(item, position)
+                    if turn is not None:
+                        turns.append(turn)
+                return sorted(turns, key=lambda turn: turn.index)
+            if isinstance(decoded, Mapping):
+                return turns_from_payload(decoded)
+        for position, line in enumerate(cleaned.splitlines()):
+            text = line.strip()
+            if text:
+                turns.append(
+                    EngineTurn(index=position, speaker="system", text=text)
+                )
+        return turns
+
+    return turns
+
+
+# Backwards-compatible private alias (M2.3 callers/tests).
+_turns_from_payload = turns_from_payload
+
+
+# ===================================================================== #
+# Duration
+# ===================================================================== #
+def determine_duration(payload: Mapping[str, Any]) -> int:
+    """Read the call duration in whole seconds, or ``0`` when unavailable.
+
+    The documented home is ``cost_info.call_duration_seconds``; the top-level
+    spellings are retained for older payloads and for Draven's own fixtures.
+    """
+    candidates = (
+        cost_info(payload).get("call_duration_seconds"),
+        cost_info(payload).get("duration_seconds"),
+        gathered_context(payload).get("call_duration_seconds"),
+        payload.get("call_duration_seconds"),
+        payload.get("duration_seconds"),
+    )
+    for value in candidates:
+        if value is None or isinstance(value, bool):
             continue
-        text = str(item.get("text") or "").strip()
-        if not text:
+        try:
+            seconds = int(float(value))
+        except (TypeError, ValueError):
             continue
-        turns.append(
-            EngineTurn(
-                index=int(item.get("index", position)),
-                speaker=str(item.get("speaker") or "system"),
-                text=text,
-                at_seconds=float(item.get("at_seconds") or 0.0),
-            )
-        )
-    return sorted(turns, key=lambda turn: turn.index)
+        if seconds >= 0:
+            return seconds
+    return 0
+
+
+# ===================================================================== #
+# Answers
+# ===================================================================== #
+_PLACEHOLDER_ANSWERS = frozenset({"unknown", "n/a", "na", "none", "null", ""})
 
 
 def _answers_from_payload(
@@ -192,22 +633,35 @@ def _answers_from_payload(
 
     A key the provider did not return yields ``answer=None``. A value is never
     invented, and a blank/placeholder value is normalised to ``None``.
+
+    ``call_status`` and ``call_disposition`` live in the same object as the
+    extracted values, so they are skipped when a question happens to share the
+    name — otherwise a status string would be stored as a screening answer.
     """
-    gathered = payload.get("gathered_context")
-    if not isinstance(gathered, Mapping):
-        gathered = {}
+    gathered = gathered_context(payload)
+
+    _RESERVED = {
+        "call_status",
+        "call_disposition",
+        "mapped_call_disposition",
+        "ai_disclosure_status",
+        "ai_permission_withdrawn",
+        "ai_processing_permission",
+    }
 
     extracted: list[ExtractedAnswer] = []
     for position, question in enumerate(questions, start=1):
         field_key = str(question.get("field_key", ""))
         if not field_key:
             continue
-        raw_value = gathered.get(field_key)
+        raw_value = None if field_key in _RESERVED else gathered.get(field_key)
         answer: Optional[str] = None
         if isinstance(raw_value, str):
             cleaned = raw_value.strip()
-            if cleaned and cleaned.lower() not in {"unknown", "n/a", "na", "none", "null"}:
+            if cleaned and cleaned.lower() not in _PLACEHOLDER_ANSWERS:
                 answer = cleaned
+        elif isinstance(raw_value, (int, float)) and not isinstance(raw_value, bool):
+            answer = str(raw_value)
         extracted.append(
             ExtractedAnswer(
                 field_key=field_key,
@@ -221,56 +675,149 @@ def _answers_from_payload(
     return extracted
 
 
+# ===================================================================== #
+# Redaction / provenance
+# ===================================================================== #
+def redact_payload(value: Any, *, depth: int = 0) -> Any:
+    """Return a copy of a provider payload with secret-bearing values masked.
+
+    Download URLs carry bearer tokens and signed query strings, and a payload
+    kept for troubleshooting must not turn the audit log into a credential store.
+    """
+    if depth > 8:  # pragma: no cover - defensive recursion guard
+        return "<truncated>"
+    if isinstance(value, Mapping):
+        redacted: dict[str, Any] = {}
+        for key, item in value.items():
+            name = str(key)
+            if _REDACT_KEY_PATTERN.search(name):
+                redacted[name] = "<redacted>"
+            elif isinstance(item, str) and _REDACT_KEY_PATTERN.search(item[:200]):
+                redacted[name] = "<redacted>"
+            else:
+                redacted[name] = redact_payload(item, depth=depth + 1)
+        return redacted
+    if isinstance(value, (list, tuple)):
+        return [redact_payload(item, depth=depth + 1) for item in value[:200]]
+    if isinstance(value, str):
+        return value[:2000]
+    return value
+
+
+def payload_digest(payload: Mapping[str, Any]) -> str:
+    """Stable digest of the canonical payload, for provenance without bulk."""
+    try:
+        encoded = json.dumps(payload, sort_keys=True, default=str).encode("utf-8")
+    except (TypeError, ValueError):  # pragma: no cover - defensive
+        encoded = repr(sorted(payload.keys())).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()
+
+
+# ===================================================================== #
+# Normalisation
+# ===================================================================== #
+def _failure_reason(payload: Mapping[str, Any]) -> Optional[str]:
+    for source in (payload, gathered_context(payload)):
+        for key in ("failure_reason", "error_message", "error", "hangup_cause"):
+            value = source.get(key)
+            if isinstance(value, str) and value.strip():
+                return value.strip()[:500]
+    return None
+
+
+def _echoed_draven_call_id(payload: Mapping[str, Any]) -> Optional[int]:
+    """The ``draven_call_id`` Draven sent at dial time and the provider echoed.
+
+    Used to prove a run belongs to the call it is being applied to. Absent or
+    unparseable values return ``None`` — the caller decides how strict to be.
+    """
+    value = initial_context(payload).get("draven_call_id")
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value
+    if isinstance(value, str) and value.strip().isdigit():
+        return int(value.strip())
+    return None
+
+
+def _provider_workflow_id(payload: Mapping[str, Any]) -> Optional[str]:
+    value = payload.get("workflow_id")
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return str(value)
+    if isinstance(value, str) and value.strip():
+        return value.strip()[:64]
+    return None
+
+
 def normalise_run(payload: Mapping[str, Any], run_id: str) -> EngineRunSnapshot:
     """Turn a provider run payload into the canonical snapshot.
 
-    Pure function. Tested against fixture payloads; no network required.
-    """
-    status_raw = payload.get("call_status") or payload.get("status")
-    status = map_status(status_raw if isinstance(status_raw, str) else None)
+    Pure function. Tested against fixtures built from the documented Dograh
+    response; no network required.
 
-    disposition_raw = payload.get("call_disposition") or payload.get(
-        "mapped_call_disposition"
+    When the run has not finished, the snapshot's ``resolved`` is ``False`` so
+    the caller retries instead of applying a premature terminal state.
+    """
+    if not isinstance(payload, Mapping):
+        raise EngineRejected(
+            "The provider returned a result that is not an object.",
+            detail=f"payload_type:{type(payload).__name__}",
+        )
+
+    status, status_reason = determine_status(payload)
+    resolved = status is not None and status.is_final
+
+    gathered = gathered_context(payload)
+    raw_status_for_reason = gathered.get("call_status") or payload.get("call_status")
+    disposition_raw = (
+        gathered.get("mapped_call_disposition")
+        or gathered.get("call_disposition")
+        or payload.get("call_disposition")
+        or payload.get("mapped_call_disposition")
     )
     disposition = map_disposition(
         disposition_raw if isinstance(disposition_raw, str) else None
     )
 
-    duration = payload.get("call_duration_seconds") or payload.get("duration_seconds") or 0
-    try:
-        duration_seconds = int(float(duration))
-    except (TypeError, ValueError):
-        duration_seconds = 0
+    withdrawn = determine_withdrawal(payload)
 
-    ai_status = AiDisclosureStatus.DISCLOSED
-    raw_ai = payload.get("ai_disclosure_status")
-    if isinstance(raw_ai, str):
-        try:
-            ai_status = AiDisclosureStatus(raw_ai)
-        except ValueError:
-            ai_status = AiDisclosureStatus.DISCLOSED
+    # A withdrawal is a terminal, consent-bearing outcome and it **outranks the
+    # status field**. A provider commonly reports such a call as "completed"
+    # because the call did complete — it just ended because the candidate revoked
+    # permission. Trusting "completed" would silently discard the withdrawal,
+    # which is the one fact that must never be lost. Withdrawal is also never
+    # inferred: it is only ever set from an explicit provider signal.
+    if withdrawn:
+        status = CallStatus.AI_PROCESSING_WITHDRAWN
+        status_reason = f"withdrawal-signal;provider-status={raw_status_for_reason}"
+        resolved = True
 
-    withdrawn = bool(payload.get("ai_permission_withdrawn")) or (
-        status is CallStatus.AI_PROCESSING_WITHDRAWN
-    )
+    if status is None:
+        status = CallStatus.IN_PROGRESS  # provisional only; resolved is False
+
+    failure_reason = _failure_reason(payload)
 
     return EngineRunSnapshot(
-        external_call_id=str(payload.get("workflow_run_id") or run_id),
+        external_call_id=str(payload.get("id") or payload.get("workflow_run_id") or run_id),
         status=status,
         outcome=disposition,
-        provider_disposition=disposition_raw if isinstance(disposition_raw, str) else None,
-        duration_seconds=duration_seconds,
-        turns=_turns_from_payload(payload),
-        answers=[],  # filled by normalise_with_questions
-        ai_disclosure_status=ai_status,
-        ai_permission_withdrawn=withdrawn,
-        failure_reason=(
-            str(payload.get("failure_reason"))
-            if payload.get("failure_reason")
-            else None
+        provider_disposition=(
+            disposition_raw if isinstance(disposition_raw, str) else None
         ),
-        source="dograh-canonical",
-        resolved=True,
+        duration_seconds=determine_duration(payload),
+        turns=turns_from_payload(payload),
+        answers=[],  # filled by normalise_with_questions
+        ai_disclosure_status=determine_disclosure(payload),
+        ai_permission_withdrawn=withdrawn,
+        failure_reason=failure_reason,
+        source=f"dograh-canonical:{status_reason}",
+        resolved=resolved,
+        provider_workflow_id=_provider_workflow_id(payload),
+        echoed_draven_call_id=_echoed_draven_call_id(payload),
+        provider_payload_digest=payload_digest(payload),
     )
 
 
@@ -292,6 +839,41 @@ def normalise_with_questions(
         failure_reason=snapshot.failure_reason,
         source=snapshot.source,
         resolved=snapshot.resolved,
+        provider_workflow_id=snapshot.provider_workflow_id,
+        echoed_draven_call_id=snapshot.echoed_draven_call_id,
+        provider_payload_digest=snapshot.provider_payload_digest,
+    )
+
+
+def normalise_trigger_response(
+    body: Mapping[str, Any], *, provider_workflow_id: Optional[str] = None
+) -> InitiationResult:
+    """Turn a documented trigger response into an :class:`InitiationResult`.
+
+    ``TriggerCallResponse`` is ``{status, workflow_run_id, workflow_run_name}``
+    with ``workflow_run_id`` an **integer**. Recording it is what lets Draven
+    reconcile later; a response without one is treated as an unconfirmed dial
+    rather than a success with a blank id.
+    """
+    run_id = body.get("workflow_run_id", body.get("id"))
+    external_call_id = None
+    if not isinstance(run_id, bool) and run_id is not None:
+        candidate = str(run_id).strip()
+        if _RUN_ID_PATTERN.match(candidate):
+            external_call_id = candidate
+
+    status_raw = body.get("status")
+    dial_state = (
+        DialState.ACCEPTED if external_call_id is not None else DialState.UNKNOWN
+    )
+
+    return InitiationResult(
+        provider=DOGRAH_PROVIDER,
+        external_call_id=external_call_id,
+        dial_state=dial_state,
+        provider_status=str(status_raw) if isinstance(status_raw, str) else None,
+        detail=None if external_call_id else "trigger response carried no run id",
+        provider_workflow_id=provider_workflow_id,
     )
 
 
@@ -315,34 +897,18 @@ def map_initiate_status(code: int, body: Mapping[str, Any]) -> DialState:
     return DialState.UNKNOWN
 
 
-def build_initiate_body(request: InitiateCallRequest) -> dict[str, Any]:
-    """The minimal payload a future adapter would send.
-
-    Only the first name, job title, question texts and Draven's own call id.
-    Deliberately excludes compensation expectations, HR notes, the full candidate
-    record and any other candidate's data.
-    """
-    return {
-        "phone_number": request.candidate_phone,
-        "initial_context": {
-            "draven_call_id": request.draven_call_id,
-            "candidate_first_name": request.candidate_first_name,
-            "job_title": request.job_title,
-            "question_keys": [str(q.get("field_key", "")) for q in request.questions],
-        },
-    }
-
-
 class DograhAdapter:
     """Inert boundary object.
 
-    It implements nothing callable in M2: every method raises
+    It implements nothing callable in M2.5: every method raises
     :class:`EngineUnavailable` stating that the provider is not activated. It is
     registered so the *registry* has a shape to grow into, and so tests can prove
     that selecting it does not quietly succeed.
 
-    A live implementation in M2.4 supplies ``transport`` and fills in these
-    methods against the documented endpoints.
+    Its normalisation helpers above *are* live, and are exercised both directly
+    by fixtures and through :class:`~app.adapters.mock_dograh.MockDograhAdapter`,
+    which returns payloads in the documented shape so the mapping, identifiers
+    and reconciliation paths are all tested without a provider.
     """
 
     name = DOGRAH_PROVIDER
@@ -366,7 +932,7 @@ class DograhAdapter:
 
     def _not_activated(self) -> EngineUnavailable:
         return EngineUnavailable(
-            "The Dograh engine is not activated in M2. "
+            "The Dograh engine is not activated in M2.5. "
             "Live provider integration requires a later approved milestone.",
             detail="provider_not_activated",
         )
@@ -402,9 +968,21 @@ __all__ = [
     "build_initiate_body",
     "build_run_url",
     "build_trigger_url",
+    "cost_info",
+    "determine_disclosure",
+    "determine_duration",
+    "determine_status",
+    "determine_withdrawal",
+    "gathered_context",
+    "initial_context",
     "map_disposition",
     "map_initiate_status",
+    "map_provider_status",
     "map_status",
     "normalise_run",
+    "normalise_trigger_response",
     "normalise_with_questions",
+    "payload_digest",
+    "redact_payload",
+    "turns_from_payload",
 ]

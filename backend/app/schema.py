@@ -75,6 +75,55 @@ _M2_CALL_COLUMNS: tuple[tuple[str, str, str], ...] = (
 )
 
 
+#: Columns added to ``calls`` by migration 003 (M2.5 provider fidelity).
+#:
+#: ``provider_workflow_id`` exists because the documented run-details route is
+#: ``/workflow/{workflow_id}/runs/{run_id}``: without it, no live reconciliation
+#: is structurally possible. The rest record provenance for a reconciled result.
+_M25_CALL_COLUMNS: tuple[tuple[str, str, str], ...] = (
+    ("provider_workflow_id", "VARCHAR(64)", "NULL"),
+    ("provider_payload_digest", "VARCHAR(64)", "NULL"),
+    ("provider_payload_snapshot", "TEXT", "NULL"),
+    ("provider_payload_fetched_at", "TIMESTAMP", "NULL"),
+)
+
+
+def _migration_003_provider_fidelity(engine: Engine) -> None:
+    """Add the provider-identity and provenance columns.
+
+    Additive only, and idempotent in the same way migration 002 is: an inspector
+    check guards each ``ALTER``, so re-running it (which ``_reconcile_schema``
+    does on every start-up) costs a catalog read and changes nothing.
+    """
+    from app import models  # noqa: F401  (registers metadata)
+    from app.db import Base
+
+    Base.metadata.create_all(bind=engine)
+
+    inspector = inspect(engine)
+    if "calls" not in inspector.get_table_names():
+        return
+
+    existing = {column["name"] for column in inspector.get_columns("calls")}
+    with engine.begin() as connection:
+        for name, sql_type, constraint in _M25_CALL_COLUMNS:
+            if name in existing:
+                continue
+            connection.execute(
+                text(f"ALTER TABLE calls ADD COLUMN {name} {sql_type} {constraint}")
+            )
+
+
+def _migration_003_down(engine: Engine) -> None:
+    """Leave the added columns in place.
+
+    Same reasoning as migration 002: SQLite may not support ``DROP COLUMN``, and
+    on PostgreSQL dropping them would discard the provenance of already
+    reconciled calls. Nullable unused columns are harmless.
+    """
+    _ = engine
+
+
 def _migration_002_async_calls(engine: Engine) -> None:
     """Add the asynchronous-call schema.
 
@@ -159,6 +208,12 @@ def _migration_002_down(engine: Engine) -> None:
 MIGRATIONS: List[Migration] = [
     Migration(1, "initial_schema", _migration_001_initial),
     Migration(2, "async_calls", _migration_002_async_calls, _migration_002_down),
+    Migration(
+        3,
+        "provider_fidelity",
+        _migration_003_provider_fidelity,
+        _migration_003_down,
+    ),
 ]
 
 LATEST_VERSION: int = max(m.version for m in MIGRATIONS)

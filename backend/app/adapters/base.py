@@ -124,6 +124,14 @@ class InitiationResult:
     #: Provider's own status string, retained for diagnostics.
     provider_status: Optional[str] = None
     detail: Optional[str] = None
+    #: The provider's workflow identifier, when it returns one.
+    #:
+    #: M2.4's audit found that the run-details route is
+    #: ``/workflow/{workflow_id}/runs/{run_id}`` and that Draven stored no
+    #: workflow id at all — so a live fetch was structurally impossible even
+    #: with a correct run id. The identifier is carried back here so the caller
+    #: can persist it against the call.
+    provider_workflow_id: Optional[str] = None
 
     @property
     def accepted(self) -> bool:
@@ -150,13 +158,35 @@ class EngineRunSnapshot:
     failure_reason: Optional[str] = None
     #: Where the canonical result came from, for the audit trail.
     source: str = "provider"
-    #: False when the provider could not be reached. The caller must retry
-    #: reconciliation rather than conclude the call failed.
+    #: False when the provider could not be reached **or** the run has not
+    #: finished. The caller must retry reconciliation rather than conclude the
+    #: call failed.
     resolved: bool = True
+
+    # ---- M2.5 identity & provenance ----
+    #: The provider's workflow id, echoed from the run payload.
+    provider_workflow_id: Optional[str] = None
+    #: ``initial_context.draven_call_id`` echoed back by the provider. Used to
+    #: prove a run belongs to the call it is about to be applied to, so one
+    #: candidate's transcript can never land against another's application.
+    echoed_draven_call_id: Optional[int] = None
+    #: SHA-256 of the canonical payload, retained so a reconciled result can be
+    #: shown to correspond to exactly one provider response without storing
+    #: candidate speech a second time. ``None`` when no payload was seen.
+    provider_payload_digest: Optional[str] = None
 
     @property
     def is_terminal(self) -> bool:
         return self.status.is_final
+
+    @property
+    def disclosure_is_proven(self) -> bool:
+        """True only when disclosure is positively evidenced.
+
+        ``UNKNOWN`` is not permission to finish a screening. Callers must not
+        treat an absent provider field as a completed disclosure.
+        """
+        return self.ai_disclosure_status.is_proven
 
 
 class EngineError(Exception):

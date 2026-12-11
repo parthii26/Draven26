@@ -46,6 +46,7 @@ from app.adapters.base import CallEngineAdapter
 from app.adapters.mock_dograh import SIMULATED_NOTICE, get_call_adapter
 from app.config import settings
 from app.domain_enums import (
+    AiDisclosureStatus,
     CallBlockReason,
     CallJobKind,
     CallOutcome,
@@ -553,6 +554,28 @@ def complete_review(
             details={"call_status": call.call_status},
         )
 
+    # ---- Disclosure gate (fail closed, M2.5) -------------------------
+    # HR may not sign off a screening whose AI disclosure was never proven. The
+    # answers are still visible and still editable; what is refused is the
+    # assertion that this was a valid, disclosed AI screening. Without this a
+    # provider that simply omitted the disclosure field would produce a
+    # fully-approved screening of a candidate who may never have been told.
+    disclosure = AiDisclosureStatus(call.ai_disclosure_status)
+    if not disclosure.is_proven:
+        raise StateError(
+            "AI disclosure was not verified for this call, so its screening "
+            "cannot be completed.",
+            details={
+                "call_id": call.id,
+                "ai_disclosure_status": disclosure.value,
+                "required_any_of": [
+                    AiDisclosureStatus.DISCLOSED.value,
+                    AiDisclosureStatus.ACKNOWLEDGED.value,
+                ],
+                "blocked_reason": "disclosure_unverified",
+            },
+        )
+
     previous = call.screening_review_state
     call.screening_review_state = ScreeningReviewState.REVIEWED.value
     call.reviewed_at = datetime.now(timezone.utc)
@@ -572,7 +595,9 @@ def complete_review(
         change_summary={
             "screening_review_state": {"from": previous, "to": call.screening_review_state},
             "reviewed_by": {"from": None, "to": reviewed_by},
+            "ai_disclosure_status": {"from": None, "to": disclosure.value},
         },
+
         entity_label=f"call {call.id}",
         actor=actor,
     )

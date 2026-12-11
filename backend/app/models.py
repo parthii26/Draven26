@@ -428,6 +428,33 @@ class Call(TimestampMixin, Base):
         String(20), nullable=False, default=ExtractionState.PENDING.value
     )
 
+    # ---------- Provider identity & provenance (M2.5) ----------
+    #: The provider's workflow id, stored at dial time.
+    #:
+    #: The documented run-details route is
+    #: ``/api/v1/workflow/{workflow_id}/runs/{run_id}``. ``external_call_id``
+    #: alone cannot address it, so without this column a live reconciliation is
+    #: structurally impossible — which is what M2.4 found.
+    provider_workflow_id: Mapped[Optional[str]] = mapped_column(
+        String(64), nullable=True
+    )
+    #: SHA-256 of the canonical provider payload the result was derived from.
+    #: Lets an HR reviewer see that a stored screening corresponds to exactly one
+    #: provider response, without keeping a second copy of candidate speech.
+    provider_payload_digest: Mapped[Optional[str]] = mapped_column(
+        String(64), nullable=True
+    )
+    #: A **redacted** copy of the canonical payload, kept for troubleshooting.
+    #: Redaction strips tokens, keys, secrets and signed download URLs; the field
+    #: is documented as diagnostic, never as a source of truth, and is never read
+    #: back into the screening pipeline.
+    provider_payload_snapshot: Mapped[Optional[str]] = mapped_column(
+        Text, nullable=True
+    )
+    provider_payload_fetched_at: Mapped[Optional[datetime]] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+
     candidate: Mapped["Candidate"] = relationship(back_populates="calls")
     application: Mapped["Application"] = relationship(back_populates="calls")
     answers: Mapped[List["ScreeningAnswer"]] = relationship(

@@ -63,6 +63,7 @@ from app.adapters.conversation import (
     ScreeningField,
     disclosure_text,
 )
+from app.adapters import dograh_boundary, dograh_fixtures
 from app.config import settings
 from app.domain_enums import AiDisclosureStatus, CallOutcome, CallStatus
 
@@ -193,6 +194,128 @@ def _confidence(seed: int) -> float:
 
 
 # --------------------------------------------------------------------- #
+# Documented provider payload construction
+# --------------------------------------------------------------------- #
+#: Provider status vocabulary, exactly as Dograh documents it.
+_DOGRAH_STATUS_BY_CALL_STATUS: Dict[CallStatus, str] = {
+    CallStatus.QUEUED: "pending",
+    CallStatus.INITIATING: "pending",
+    CallStatus.RINGING: "in_progress",
+    CallStatus.ANSWERED: "in_progress",
+    CallStatus.IN_PROGRESS: "in_progress",
+    CallStatus.COMPLETED: "completed",
+    CallStatus.INCOMPLETE: "incomplete",
+    CallStatus.NO_ANSWER: "no_answer",
+    CallStatus.BUSY: "busy",
+    CallStatus.CANCELLED: "cancelled",
+    CallStatus.FAILED: "failed",
+    CallStatus.AI_PROCESSING_WITHDRAWN: "completed",
+    CallStatus.CALLBACK_REQUESTED: "completed",
+    CallStatus.NOT_INTERESTED: "completed",
+}
+
+
+def _provider_turn(turn: EngineTurn) -> Dict[str, object]:
+    """Render one turn in the provider's own vocabulary.
+
+    Draven speaks ``ai_agent``/``candidate``; Dograh's transcript uses
+    ``agent``/``user``/``system``. Converting here means the normaliser's speaker
+    mapping is genuinely exercised instead of being fed its own output.
+    """
+    speaker = {"ai_agent": "agent", "candidate": "user"}.get(turn.speaker, "system")
+    return {
+        "index": turn.index,
+        "speaker": speaker,
+        "text": turn.text,
+        "at_seconds": turn.at_seconds,
+    }
+
+
+def build_documented_payload(
+    run: "_SimulatedRun",
+    *,
+    draven_call_id: int,
+    workflow_id: int = dograh_fixtures.FIXTURE_WORKFLOW_ID,
+    question_keys: Sequence[str] = (),
+) -> Dict[str, object]:
+    """Render the simulated run as Dograh's documented run-details payload.
+
+    This is the fidelity mechanism for M2.5. The mock does not return its own
+    dataclass: it emits the shape the provider documents — status nested in
+    ``gathered_context``, duration in ``cost_info``, a ``transcript_url`` instead
+    of inline turns — and ``fetch_run`` normalises that shape through the real
+    boundary functions. A regression in the mapping therefore breaks the ordinary
+    call tests, not just a dedicated fixture test.
+
+    The transcript is served from a **process-local** document keyed by the run
+    id; nothing is fetched over a network.
+    """
+    status = _DOGRAH_STATUS_BY_CALL_STATUS.get(run.status, "incomplete")
+
+    gathered: Dict[str, object] = {
+        "call_status": status,
+        "call_disposition": run.outcome.value,
+        "mapped_call_disposition": run.outcome.value,
+    }
+    # ---- The two signals Dograh does not document ----------------------
+    #
+    # The simulated provider emits them on purpose, playing the part of a *future*
+    # Dograh workflow configured to report disclosure and consent state — which
+    # is exactly what ``M2_5_CONSENT_WITHDRAWAL_DESIGN.md`` says a live workflow
+    # must do.
+    #
+    # Emitting them is what puts the fail-closed disclosure handling and the whole
+    # withdrawal policy on the ordinary call path, so both are covered by the
+    # existing 173-test regression suite rather than by one isolated unit test.
+    #
+    # This is NOT a claim that Dograh sends these fields. It does not, and the
+    # boundary treats their absence as UNKNOWN (disclosure) and "no withdrawal
+    # reported" (consent). The signal is only emitted when the simulated engine
+    # positively knows the answer, modelled on what a real workflow would prove.
+    if run.ai_disclosure_status.is_proven:
+        gathered["ai_disclosure_status"] = run.ai_disclosure_status.value
+    if run.ai_permission_withdrawn:
+        gathered["ai_permission_withdrawn"] = True
+    # Extracted values live in the same object as the status, exactly as
+    # documented — and that collision is why the answer mapper skips reserved
+    # keys.
+    for answer in run.answers:
+        if answer.answer is not None:
+            gathered[answer.field_key] = answer.answer
+
+    payload: Dict[str, object] = {
+        "id": int(run.external_call_id.split("-")[-1]) if run.external_call_id.split("-")[-1].isdigit() else 0,
+        "workflow_id": workflow_id,
+        "name": f"Simulated screening run {run.external_call_id}",
+        "mode": "outbound",
+        "created_at": datetime.now(timezone.utc).isoformat(),
+        "is_completed": run.is_completed,
+        "definition_id": 7,
+        "call_type": "outbound",
+        "workflow_name": "Draven Screening (simulated)",
+        "version_number": 3,
+        # No recording artifact ever exists, and none is simulated.
+        "recording_url": None,
+        "transcript_url": dograh_fixtures.make_transcript_url(run_id=0),
+        "initial_context": {
+            "draven_call_id": draven_call_id,
+            "question_keys": list(question_keys),
+        },
+        "gathered_context": gathered,
+        "cost_info": {
+            "call_duration_seconds": run.duration_seconds,
+            "total_cost": 0.0,
+            "simulated": True,
+        },
+        "logs": {},
+        "annotations": {"simulated": True},
+    }
+    if run.failure_reason:
+        payload["failure_reason"] = run.failure_reason
+    return payload
+
+
+# --------------------------------------------------------------------- #
 # Process-local run store
 # --------------------------------------------------------------------- #
 @dataclass
@@ -212,6 +335,13 @@ class _SimulatedRun:
     failure_reason: Optional[str] = None
     cancelled: bool = False
     fetched_count: int = 0
+    #: The run payload in **Dograh's documented shape**, as the provider would
+    #: return it from ``GET /workflow/{id}/runs/{id}``. ``fetch_run`` normalises
+    #: this rather than returning the dataclass fields directly, so every test
+    #: that runs a mock call exercises the real provider mapping.
+    payload: Dict[str, object] = field(default_factory=dict)
+    #: Whether the simulated provider reports the run as finished.
+    is_completed: bool = True
 
 
 class _RunStore:
@@ -252,6 +382,28 @@ class _RunStore:
 #: adapter objects in one process must see the same runs.
 _RUN_STORE = _RunStore()
 
+#: Transcript documents, keyed by run id. Stands in for the provider's download
+#: endpoint: ``fetch_run`` resolves ``transcript_url`` through here, so transcript
+#: ingestion follows the documented path (URL -> document -> turns) without any
+#: network call. A missing entry simulates a transcript that has not been
+#: produced yet.
+_TRANSCRIPT_STORE: Dict[str, list[dict]] = {}
+
+
+def get_mock_transcript(external_call_id: str) -> Optional[list[dict]]:
+    """Return the simulated transcript document for a run, if present."""
+    return _TRANSCRIPT_STORE.get(external_call_id)
+
+
+def set_mock_transcript(external_call_id: str, turns: list[dict]) -> None:
+    """Replace the simulated transcript document. Test helper."""
+    _TRANSCRIPT_STORE[external_call_id] = list(turns)
+
+
+def forget_mock_transcript(external_call_id: str) -> None:
+    """Remove the simulated transcript document. Test helper."""
+    _TRANSCRIPT_STORE.pop(external_call_id, None)
+
 
 def get_mock_run(external_call_id: str):
     """Return the stored simulated run, or ``None``.
@@ -281,6 +433,8 @@ def force_completed(external_call_id: str) -> bool:
     run.ai_permission_withdrawn = False
     run.status = CallStatus.COMPLETED
     run.outcome = CallOutcome.SCREENING_COMPLETED
+    run.is_completed = True
+    _refresh_payload(run)
     return True
 
 
@@ -295,12 +449,50 @@ def force_withdrawal(external_call_id: str, *, outcome: str = "ai_processing_wit
     run.outcome = CallOutcome(outcome)
     run.status = CallStatus.COMPLETED
     run.answers = []
+    _refresh_payload(run)
     return True
+
+
+def force_incomplete(external_call_id: str) -> bool:
+    """Make a simulated run report a finished-but-unclassified result.
+
+    Models the provider saying ``is_completed: true`` without a usable terminal
+    status — the case that must become ``INCOMPLETE``, never ``FAILED``.
+    """
+    run = _RUN_STORE.get(external_call_id)
+    if run is None:
+        return False
+    run.is_completed = True
+    run.payload = {
+        key: value
+        for key, value in (run.payload or {}).items()
+        if key != "gathered_context"
+    }
+    run.payload["is_completed"] = True
+    run.payload["gathered_context"] = {"extracted_text": "unclassified result"}
+    return True
+
+
+def _refresh_payload(run: "_SimulatedRun") -> None:
+    """Re-render a run's payload after its state was changed by a test helper."""
+    draven_call_id = int(
+        (run.payload.get("initial_context") or {}).get("draven_call_id") or 0
+    )
+    question_keys = list(
+        (run.payload.get("initial_context") or {}).get("question_keys") or []
+    )
+    run.payload = build_documented_payload(
+        run,
+        draven_call_id=draven_call_id,
+        workflow_id=int(run.payload.get("workflow_id") or dograh_fixtures.FIXTURE_WORKFLOW_ID),
+        question_keys=question_keys,
+    )
 
 
 def reset_mock_store() -> None:
     """Clear simulated provider state. Test helper."""
     _RUN_STORE.clear()
+    _TRANSCRIPT_STORE.clear()
 
 
 # --------------------------------------------------------------------- #
@@ -350,6 +542,23 @@ class MockDograhAdapter(CallEngineAdapter):
 
         # Generate the conversation now (deterministic, no I/O).
         run = self._simulate_conversation(request, external_call_id=external_call_id)
+
+        # Render it in the provider's documented shape. ``fetch_run`` normalises
+        # this rather than reading the dataclass, so the provider mapping is on
+        # the path of every ordinary call test.
+        run.payload = build_documented_payload(
+            run,
+            draven_call_id=request.draven_call_id,
+            question_keys=[
+                str(q.get("field_key", "")) for q in request.questions
+            ],
+        )
+        # The transcript is served from a local document, exactly as a real
+        # download endpoint would serve it: a URL, resolved without a network.
+        _TRANSCRIPT_STORE[external_call_id] = [
+            _provider_turn(turn) for turn in run.turns
+        ]
+
         _RUN_STORE.put(run)
 
         logger.info(
@@ -366,6 +575,7 @@ class MockDograhAdapter(CallEngineAdapter):
             dial_state=DialState.ACCEPTED,
             disclosure_message=self.disclosure_message(),
             provider_status="initiated",
+            provider_workflow_id=str(dograh_fixtures.FIXTURE_WORKFLOW_ID),
         )
 
     # ------------------------------------------------------------------ #
@@ -387,19 +597,47 @@ class MockDograhAdapter(CallEngineAdapter):
 
         run.fetched_count += 1
 
+        # Normalise the *provider-shaped* payload through the real boundary, then
+        # overlay the mock's answer set.
+        #
+        # Two things are happening here, and both matter:
+        #
+        # 1. The status, duration, disclosure and withdrawal fields come from
+        #    ``normalise_run`` reading ``gathered_context`` / ``cost_info``. If
+        #    that mapping breaks, ordinary call tests break with it — which is
+        #    the point of rendering a payload instead of returning the dataclass.
+        # 2. Transcript turns come from the transcript *document*, exactly as a
+        #    real provider supplies them via ``transcript_url``. A run with no
+        #    document therefore has no turns, which is the documented behaviour
+        #    when a transcript has not been produced.
+        snapshot = dograh_boundary.normalise_run(run.payload, run.external_call_id)
+
+        document = _TRANSCRIPT_STORE.get(run.external_call_id)
+        turns = (
+            dograh_boundary.turns_from_payload({"transcript": document})
+            if document is not None
+            else []
+        )
+
         return EngineRunSnapshot(
             external_call_id=run.external_call_id,
-            status=run.status,
-            outcome=run.outcome,
+            status=snapshot.status,
+            outcome=snapshot.outcome,
             provider_disposition=run.provider_disposition,
-            duration_seconds=run.duration_seconds,
-            turns=list(run.turns),
+            duration_seconds=snapshot.duration_seconds,
+            turns=turns,
             answers=list(run.answers),
-            ai_disclosure_status=run.ai_disclosure_status,
-            ai_permission_withdrawn=run.ai_permission_withdrawn,
-            failure_reason=run.failure_reason,
+            # Taken from the normalised payload, not from the dataclass. If the
+            # provider omits the disclosure field, this is UNKNOWN — which is the
+            # whole point of the fail-closed change.
+            ai_disclosure_status=snapshot.ai_disclosure_status,
+            ai_permission_withdrawn=snapshot.ai_permission_withdrawn,
+            failure_reason=snapshot.failure_reason,
             source="mock-canonical",
-            resolved=True,
+            resolved=snapshot.resolved,
+            provider_workflow_id=snapshot.provider_workflow_id,
+            echoed_draven_call_id=snapshot.echoed_draven_call_id,
+            provider_payload_digest=snapshot.provider_payload_digest,
         )
 
     # ------------------------------------------------------------------ #

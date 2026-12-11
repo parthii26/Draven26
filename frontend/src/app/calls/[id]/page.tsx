@@ -68,12 +68,58 @@ const CALL_STATUS_TONES: Record<string, string> = {
   cancelled: "badge-neutral",
   callback_requested: "badge-purple",
   ai_processing_withdrawn: "badge-amber",
+  incomplete: "badge-amber",
   not_interested: "badge-neutral",
   do_not_contact: "badge-red",
 };
 
 const callStatusTone = (status: string): string =>
   CALL_STATUS_TONES[status] ?? "badge-neutral";
+
+/**
+ * Disclosure is not decoration.
+ *
+ * The backend refuses to complete a screening review when the provider never
+ * proved the candidate was told they were speaking to an AI. Showing "Unknown"
+ * with no explanation would leave HR staring at a button that returns 409.
+ * These strings must stay in step with `PROVEN_DISCLOSURE_STATUSES` on the
+ * backend: only `disclosed` and `acknowledged` may unblock review.
+ */
+const DISCLOSURE_COPY: Record<string, { tone: string; detail: string }> = {
+  disclosed: {
+    tone: "badge-green",
+    detail: "The AI disclosure was verified in the provider's result.",
+  },
+  acknowledged: {
+    tone: "badge-green",
+    detail: "The candidate acknowledged the AI disclosure.",
+  },
+  declined: {
+    tone: "badge-red",
+    detail: "The candidate declined to continue after the AI disclosure.",
+  },
+  pending: {
+    tone: "badge-amber",
+    detail:
+      "The call has not reached a point where disclosure could be verified.",
+  },
+  unknown: {
+    tone: "badge-red",
+    detail:
+      "The provider did not report whether the AI disclosure happened. This " +
+      "screening cannot be marked reviewed until it does.",
+  },
+};
+
+const disclosureCopy = (status: string) =>
+  DISCLOSURE_COPY[status] ?? {
+    tone: "badge-red",
+    detail: `Unrecognised disclosure status "${status}" — treated as unverified.`,
+  };
+
+/** True only for statuses that unblock the review button. */
+const disclosureIsProven = (status: string): boolean =>
+  status === "disclosed" || status === "acknowledged";
 
 export default function CallReviewPage() {
   const params = useParams();
@@ -380,6 +426,20 @@ export default function CallReviewPage() {
             </div>
           </div>
 
+          <div className="stat">
+            <div className="stat-label">AI disclosure</div>
+            <div className="stat-value" style={{ fontSize: "1.25rem", marginTop: "0.45rem" }}>
+              <Badge tone={disclosureCopy(call.ai_disclosure_status).tone}>
+                {titleCase(call.ai_disclosure_status)}
+              </Badge>
+            </div>
+            <div className="stat-hint">
+              {disclosureIsProven(call.ai_disclosure_status)
+                ? "Verified"
+                : "Unverified — review blocked"}
+            </div>
+          </div>
+
           <div className="stat tone-teal">
             <div className="stat-label">Duration</div>
             <div className="stat-value">{formatDuration(call.duration_seconds)}</div>
@@ -613,6 +673,11 @@ export default function CallReviewPage() {
                   </Alert>
                 ) : (
                   <>
+                    {!disclosureIsProven(call.ai_disclosure_status) ? (
+                      <Alert tone="error" title="AI disclosure not verified">
+                        {disclosureCopy(call.ai_disclosure_status).detail}
+                      </Alert>
+                    ) : null}
                     <div className="field">
                       <label className="label" htmlFor="review-notes">
                         Review notes (optional)
@@ -630,7 +695,7 @@ export default function CallReviewPage() {
                         type="button"
                         className="btn btn-primary"
                         onClick={completeReview}
-                        disabled={reviewing}
+                        disabled={reviewing || !disclosureIsProven(call.ai_disclosure_status)}
                       >
                         {reviewing ? <span className="spinner" /> : <IconCheck size={15} />}
                         Mark screening as reviewed

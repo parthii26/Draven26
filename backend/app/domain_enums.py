@@ -175,6 +175,12 @@ class CallStatus(StrEnum):
 
     # ---- Terminal states ----
     COMPLETED = "completed"
+    #: The run ended without failure but the provider never reported a final
+    #: result (M2.5). Deliberately distinct from ``FAILED``: an incomplete run is
+    #: ``unknown``, not ``failed``, and the UI must not present it as a failure.
+    #: It reaches the same human-review route as ``FAILED`` because either way a
+    #: human has to decide what happens next.
+    INCOMPLETE = "incomplete"
     NO_ANSWER = "no_answer"
     BUSY = "busy"
     FAILED = "failed"
@@ -211,6 +217,7 @@ _CALL_STATUS_LABELS = {
     CallStatus.ANSWERED: "Answered",
     CallStatus.IN_PROGRESS: "In progress",
     CallStatus.COMPLETED: "Completed",
+    CallStatus.INCOMPLETE: "Incomplete result",
     CallStatus.NO_ANSWER: "No answer",
     CallStatus.BUSY: "Busy",
     CallStatus.FAILED: "Failed",
@@ -235,6 +242,7 @@ _CALL_STATUS_RANK = {
 FINAL_CALL_STATUSES: frozenset[CallStatus] = frozenset(
     {
         CallStatus.COMPLETED,
+        CallStatus.INCOMPLETE,
         CallStatus.NO_ANSWER,
         CallStatus.BUSY,
         CallStatus.FAILED,
@@ -340,16 +348,31 @@ _RECORDING_LABELS = {
 
 
 class AiDisclosureStatus(StrEnum):
-    """Whether the candidate was told they are speaking to an AI system."""
+    """Whether the candidate was told they are speaking to an AI system.
+
+    **Fail-closed (M2.5).** :attr:`UNKNOWN` exists so that a provider which
+    omits or malforms the disclosure field can never be read as ``DISCLOSED``.
+    Before M2.5 the normaliser defaulted a missing field to ``DISCLOSED``, which
+    meant the ledger asserted an event nobody had observed. Only an explicit,
+    verified disclosure signal may produce ``DISCLOSED``.
+    """
 
     PENDING = "pending"
     DISCLOSED = "disclosed"
     ACKNOWLEDGED = "acknowledged"
     DECLINED = "declined"
+    #: The engine did not tell us whether disclosure happened. Never permission
+    #: to finish screening (see ``PROVEN_DISCLOSURE_STATUSES``).
+    UNKNOWN = "unknown"
 
     @property
     def label(self) -> str:
         return _DISCLOSURE_LABELS[self]
+
+    @property
+    def is_proven(self) -> bool:
+        """True only when disclosure is positively evidenced."""
+        return self in PROVEN_DISCLOSURE_STATUSES
 
 
 _DISCLOSURE_LABELS = {
@@ -357,7 +380,19 @@ _DISCLOSURE_LABELS = {
     AiDisclosureStatus.DISCLOSED: "Disclosed",
     AiDisclosureStatus.ACKNOWLEDGED: "Acknowledged by candidate",
     AiDisclosureStatus.DECLINED: "Declined by candidate",
+    AiDisclosureStatus.UNKNOWN: "Not verified",
 }
+
+
+#: Disclosure states that count as evidence the candidate was told.
+#: ``UNKNOWN`` and ``PENDING`` are conspicuously absent: neither proves anything,
+#: so neither may be treated as permission to complete an AI screening.
+PROVEN_DISCLOSURE_STATUSES: frozenset[AiDisclosureStatus] = frozenset(
+    {
+        AiDisclosureStatus.DISCLOSED,
+        AiDisclosureStatus.ACKNOWLEDGED,
+    }
+)
 
 
 class ReviewStatus(StrEnum):

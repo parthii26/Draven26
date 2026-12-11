@@ -255,10 +255,20 @@ class CallWorker:
             return False
 
         # ---- Provider accepted. Persist the run id immediately. --------
+        #
+        # Note what is *not* written here: ``ai_disclosure_status``. A dial being
+        # accepted says nothing about whether the candidate was told they are
+        # speaking to an AI. M2.4 set ``DISCLOSED`` at this point, which meant the
+        # ledger asserted an event nobody had observed and no provider had
+        # reported. Disclosure is now recorded only from the canonical result,
+        # and an absent signal stays ``UNKNOWN`` (fail closed).
         call.external_call_id = result.external_call_id
         call.call_status = CallStatus.IN_PROGRESS.value
-        call.ai_disclosure_status = AiDisclosureStatus.DISCLOSED.value
+        call.ai_disclosure_status = AiDisclosureStatus.PENDING.value
         call.reconciliation_state = ReconciliationState.PENDING.value
+        if result.provider_workflow_id:
+            # Needed to address the documented run-details route later.
+            call.provider_workflow_id = result.provider_workflow_id
         db.flush()
 
         record_audit(
@@ -271,6 +281,10 @@ class CallWorker:
                 "provider_status": {"from": None, "to": result.provider_status},
                 "dial_state": {"from": None, "to": result.dial_state.value},
                 "attempt": {"from": None, "to": call.attempts},
+                "provider_workflow_id": {
+                    "from": None,
+                    "to": result.provider_workflow_id,
+                },
             },
             entity_label=f"call {call.id}",
             actor=self.worker_id,
