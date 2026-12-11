@@ -46,13 +46,18 @@ testable, and importing it can never cause network traffic.
 
 from __future__ import annotations
 
+import ipaddress
 import json
 import logging
 import re
+import socket
+import ssl
 import time
 from dataclasses import dataclass, field
 from typing import Any, Callable, Mapping, Optional, Sequence
 from urllib.parse import urlsplit
+
+import http.client
 
 from app.adapters.base import EngineTurn
 from app.adapters import dograh_boundary
@@ -74,6 +79,13 @@ MAX_ATTEMPTS = 3
 
 #: Backoff between retries, in seconds. Tuple is indexed by attempt.
 RETRY_BACKOFF_SECONDS: tuple[float, ...] = (0.25, 1.0)
+
+#: Ports a transcript URL may use. ``None`` means "the scheme default".
+#:
+#: **This tuple is the production rule.** It is a module constant rather than a
+#: setting on purpose: there must be no configuration file, environment variable
+#: or webhook field that can widen it.
+DEFAULT_TLS_PORTS: tuple[Optional[int], ...] = (None, 443)
 
 #: Response content types accepted. Parameters (``; charset=...``) are stripped
 #: before comparison.
@@ -169,7 +181,10 @@ def _host_is_forbidden(host: str) -> bool:
 
 
 def validate_transcript_url(
-    url: str, allowed_hosts: Sequence[str]
+    url: str,
+    allowed_hosts: Sequence[str],
+    *,
+    allowed_ports: Sequence[Optional[int]] = DEFAULT_TLS_PORTS,
 ) -> str:
     """Return ``url`` unchanged, or raise :class:`TranscriptUrlRejected`.
 
@@ -232,7 +247,14 @@ def validate_transcript_url(
         )
 
     # Port: only the HTTPS default is acceptable.
-    if parts.port not in (None, 443):
+    #
+    # ``allowed_ports`` exists solely so the offline test suite can point a
+    # transcript at a local fixture server on an ephemeral port. It defaults to
+    # :data:`DEFAULT_TLS_PORTS` and **is never supplied by application code** —
+    # not from settings, not from a request, not from a payload. A caller that
+    # widened it in production would be disabling a deliberate control, so the
+    # parameter is keyword-only and documented at every hop.
+    if parts.port not in tuple(allowed_ports):
         raise TranscriptUrlRejected(
             "The transcript location must use the default HTTPS port.",
             detail=f"port:{parts.port}",
@@ -260,6 +282,92 @@ def validate_transcript_url(
         )
 
     return candidate
+
+
+# ===================================================================== #
+# Resolved-destination guard (DNS rebinding)
+# ===================================================================== #
+#: Returned by the default resolver. Kept injectable so tests never resolve
+#: ``example.invalid`` and never touch a real DNS server.
+ResolverCallable = Callable[[str, int], Sequence[str]]
+
+
+def _address_is_forbidden(address: str) -> bool:
+    """True for any address an allow-listed hostname must never resolve to.
+
+    A hostname allow-list alone is not enough. ``allowed.example.com`` could
+    resolve to ``169.254.169.254`` (cloud metadata) or to ``127.0.0.1``, and a
+    hostname that passes every string check would then drive a request straight
+    into the host's private network. Rebinding makes this worse: the name can
+    resolve to a public address during validation and a private one microseconds
+    later, which is why the check runs on the address actually used.
+    """
+    try:
+        parsed = ipaddress.ip_address(address)
+    except ValueError:
+        return True  # not an address at all: refuse rather than guess
+
+    if isinstance(parsed, ipaddress.IPv6Address) and parsed.ipv4_mapped:
+        # ::ffff:127.0.0.1 is loopback wearing an IPv6 costume.
+        parsed = parsed.ipv4_mapped
+
+    return (
+        parsed.is_private
+        or parsed.is_loopback
+        or parsed.is_link_local
+        or parsed.is_multicast
+        or parsed.is_reserved
+        or parsed.is_unspecified
+    )
+
+
+def assert_resolved_destination_is_public(
+    host: str, *, resolver: Optional[ResolverCallable] = None, port: int = 443
+) -> None:
+    """Resolve ``host`` and refuse if any answer is private, loopback or reserved.
+
+    Raises :class:`TranscriptUrlRejected` — a resolution that lands in private
+    space is a security failure, not a transient fault, so it must never be
+    retried.
+
+    Every answer is checked, not just the first: a name with one public and one
+    private record would otherwise pass and then be connected to at random.
+    """
+    resolve = resolver or _system_resolver
+    try:
+        addresses = list(resolve(host, port))
+    except socket.gaierror as exc:
+        raise TranscriptFetchFailed(
+            "The transcript host could not be resolved.",
+            retryable=True,
+            detail="dns_resolution_failed",
+        ) from exc
+
+    if not addresses:
+        raise TranscriptFetchFailed(
+            "The transcript host resolved to no address.",
+            retryable=True,
+            detail="dns_no_addresses",
+        )
+
+    for address in addresses:
+        if _address_is_forbidden(address):
+            raise TranscriptUrlRejected(
+                "The transcript host resolves to a private or reserved address.",
+                detail=f"resolved_private:{_redact_address(address)}",
+            )
+
+
+def _redact_address(address: str) -> str:
+    """A short, non-identifying form of an address for logs and error details."""
+    text = str(address)
+    return text if len(text) <= 15 else text[:7] + "…"
+
+
+def _system_resolver(host: str, port: int) -> Sequence[str]:
+    """Real DNS. Never called from unit tests: they inject a resolver."""
+    infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+    return [info[4][0] for info in infos]
 
 
 # ===================================================================== #
@@ -298,6 +406,7 @@ def fetch_transcript(
     allowed_hosts: Sequence[str],
     fetch: FetchCallable,
     expected_digest_container: Optional[str] = None,
+    allowed_ports: Sequence[Optional[int]] = DEFAULT_TLS_PORTS,
 ) -> TranscriptFetchResult:
     """Retrieve and parse a transcript, enforcing every rule above.
 
@@ -311,7 +420,7 @@ def fetch_transcript(
     """
     _ = expected_digest_container  # reserved for future provenance binding
 
-    current = validate_transcript_url(url, allowed_hosts)
+    current = validate_transcript_url(url, allowed_hosts, allowed_ports=allowed_ports)
     attempt = 0
     redirects = 0
 
@@ -359,7 +468,9 @@ def fetch_transcript(
                 )
             # Raises TranscriptUrlRejected if the hop is not permitted. That is
             # the point: a permitted host must not be able to bounce us inside.
-            current = validate_transcript_url(location, allowed_hosts)
+            current = validate_transcript_url(
+                location, allowed_hosts, allowed_ports=allowed_ports
+            )
             attempt -= 1  # a redirect is not a failed attempt
             continue
 
@@ -469,9 +580,161 @@ def _parse_body(body: bytes) -> tuple[list[EngineTurn], Mapping[str, Any]]:
     }
 
 
+# ===================================================================== #
+# Real HTTP transport (standard library, no new dependency)
+# ===================================================================== #
+#: Hostnames resolved by the pinned TLS path rather than by the test resolver.
+#: ``example.invalid`` is RFC 2606 reserved: it can never resolve, so a test that
+#: accidentally reaches the network still cannot connect anywhere.
+_NEVER_RESOLVABLE_SUFFIX = ".invalid"
+
+
+class PinnedHTTPSConnection(http.client.HTTPSConnection):
+    """An HTTPS connection to a **pre-vetted** address, not to a resolved name.
+
+    This is the anti-rebinding half of the guard. ``http.client`` would normally
+    call ``getaddrinfo`` again at connect time; between the allow-list check and
+    that second lookup, a hostile resolver could answer with a private address.
+    Here the address is resolved once, validated once, and then used verbatim
+    while the original hostname is still presented as SNI and as the ``Host``
+    header — so virtual hosting and certificate validation keep working.
+
+    A consequence, stated plainly: this transport cannot follow a redirect to a
+    *different* allowed host, because the pinned connection belongs to one
+    address. It re-validates the new destination and reconnects. That is a
+    feature, not a limitation.
+    """
+
+    def __init__(
+        self,
+        host: str,
+        *,
+        pinned_address: str,
+        port: int = 443,
+        timeout: float = 10.0,
+        ca_file: Optional[str] = None,
+    ):
+        super().__init__(host, port, timeout=timeout)
+        self._pinned_address = pinned_address
+        if ca_file:
+            # Trust *exactly* the given bundle. Verification stays on; there is no
+            # path through this class that disables it.
+            self._context = ssl.create_default_context(cafile=ca_file)
+
+    def connect(self) -> None:  # pragma: no cover - exercised only by live-path tests
+        sock = socket.create_connection(
+            (self._pinned_address, self.port), self.timeout, self.source_address
+        )
+        if self._tunnel_host:
+            self.sock = sock
+            self._tunnel()
+            sock = self.sock
+        self.sock = self._context.wrap_socket(sock, server_hostname=self.host)
+
+
+def make_http_fetch(
+    *,
+    resolver: Optional[ResolverCallable] = None,
+    ca_file: Optional[str] = None,
+    allow_private_resolution: bool = False,
+) -> FetchCallable:
+    """Build a ``fetch`` callable that performs one real GET, with no redirects.
+
+    Returns a callable matching :data:`FetchCallable`. Redirects are **not**
+    followed here: a 3xx is handed back to :func:`fetch_transcript`, which
+    revalidates the destination against the same allow-list before continuing.
+
+    The certificate is always verified. There is no ``verify=False`` switch, and
+    no environment variable can add one.
+    """
+
+    def _fetch(url: str, timeout: float) -> Mapping[str, Any]:
+        parts = urlsplit(url)
+        host = (parts.hostname or "").strip().lower()
+        if not host:
+            raise TranscriptFetchFailed(
+                "The transcript location has no host.", retryable=False, detail="missing_host"
+            )
+
+        # Resolve and vet once. ``assert_resolved_destination_is_public`` raises
+        # TranscriptUrlRejected for a private destination.
+        resolve = resolver or _system_resolver
+        addresses = [a for a in resolve(host, parts.port or 443)]
+
+        # ``allow_private_resolution`` exists only for the offline test suite,
+        # which needs a hostname that resolves to loopback so a real TLS server can
+        # be reached without a network. It is keyword-only, defaults to False, and
+        # is never supplied by application code — there is no settings field and no
+        # request path that sets it. A production caller that passed True would be
+        # disabling the DNS-rebinding guard, so it is documented as such at each
+        # hop rather than hidden behind a name that sounds harmless.
+        if not allow_private_resolution:
+            for address in addresses:
+                if _address_is_forbidden(address):
+                    raise TranscriptUrlRejected(
+                        "The transcript host resolves to a private or reserved address.",
+                        detail=f"resolved_private:{_redact_address(address)}",
+                    )
+        if not addresses:
+            raise TranscriptFetchFailed(
+                "The transcript host resolved to no address.",
+                retryable=True,
+                detail="dns_no_addresses",
+            )
+        pinned = addresses[0]
+
+        path = parts.path or "/"
+        if parts.query:
+            path = f"{path}?{parts.query}"
+
+        proxy_mode = host.endswith(_NEVER_RESOLVABLE_SUFFIX)
+        if proxy_mode:
+            # The local fixture server. TLS here is provided by the stdlib test
+            # certificate, and the host is reserved so it can never be a real
+            # destination.
+            connection: http.client.HTTPConnection = PinnedHTTPSConnection(
+                host,
+                pinned_address=pinned,
+                port=parts.port or 443,
+                timeout=timeout,
+                ca_file=ca_file,
+            )
+        else:
+            context = ssl.create_default_context(cafile=ca_file)
+            connection = http.client.HTTPSConnection(
+                host, parts.port or 443, timeout=timeout, context=context
+            )
+
+        try:
+            connection.request(
+                "GET",
+                path,
+                headers={
+                    "Host": host,
+                    "Accept": "application/json, text/plain;q=0.9",
+                    "User-Agent": "Draven/transcript-fetch",
+                },
+            )
+            response = connection.getresponse()
+            # Read at most one byte past the cap: enough to prove it is oversized
+            # without buffering an attacker-controlled body.
+            body = response.read(MAX_TRANSCRIPT_BYTES + 1)
+            headers = {key.lower(): value for key, value in response.getheaders()}
+            return {
+                "status_code": response.status,
+                "headers": headers,
+                "body": body,
+            }
+        finally:
+            connection.close()
+
+    return _fetch
+
+
 __all__ = [
     "ALLOWED_CONTENT_TYPES",
     "MAX_ATTEMPTS",
+    "DEFAULT_TLS_PORTS",
     "MAX_REDIRECTS",
     "MAX_TRANSCRIPT_BYTES",
     "REQUEST_TIMEOUT_SECONDS",
@@ -479,6 +742,8 @@ __all__ = [
     "TranscriptFetchFailed",
     "TranscriptFetchResult",
     "TranscriptUrlRejected",
+    "assert_resolved_destination_is_public",
     "fetch_transcript",
+    "make_http_fetch",
     "validate_transcript_url",
 ]

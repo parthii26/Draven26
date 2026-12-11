@@ -11,10 +11,10 @@ from __future__ import annotations
 
 from functools import lru_cache
 from pathlib import Path
-from typing import List
+from typing import Annotated, List
 
 from pydantic import Field, field_validator
-from pydantic_settings import BaseSettings, SettingsConfigDict
+from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
 
 # backend/app/config.py -> backend/
 BACKEND_DIR: Path = Path(__file__).resolve().parent.parent
@@ -91,6 +91,37 @@ class Settings(BaseSettings):
     #: API key for the authenticated provider pull. Deliberately unset in M2.
     dograh_api_key: str = ""
 
+    # ---- Transcript retrieval (M2.5.1, wired) ------------------------
+    #: Exact hostnames a provider-supplied transcript URL may point at.
+    #:
+    #: Comparison is exact and case-insensitive: suffix matching is deliberately
+    #: not used, because ``allowed.example.com.attacker.test`` ends with a
+    #: permitted host and would pass a naive ``endswith`` check. Wildcards are
+    #: not supported and an entry containing ``*`` is dropped at validation time.
+    #:
+    #: The default is the RFC 2606 reserved host ``files.example.invalid``, which
+    #: can never resolve. That makes the mock workflow exercisable end to end
+    #: without opening the door to any real destination: a live deployment must
+    #: set this explicitly to its own storage hostname.
+    #:
+    #: ``NoDecode`` is what makes a comma-separated environment value work.
+    #: ``pydantic-settings`` JSON-decodes any list field *before* validators run,
+    #: so ``TRANSCRIPT_ALLOWED_HOSTS=a.test,b.test`` would fail to parse. With
+    #: ``NoDecode`` the raw string reaches the validator below, which splits and
+    #: sanitises it. (``cors_origins`` has the same latent issue; it is left alone
+    #: because changing it is outside this task's scope.)
+    transcript_allowed_hosts: Annotated[List[str], NoDecode] = Field(
+        default_factory=lambda: ["files.example.invalid"]
+    )
+    #: Whether the reconciler should retrieve a transcript over HTTP when the
+    #: canonical run result carries ``transcript_url``. Off by default because the
+    #: mock resolves documents in-process; on, the request goes through the full
+    #: SSRF guard. Turning this on with an empty allow-list retrieves nothing.
+    transcript_fetch_enabled: bool = False
+    #: Base URL the *fixture* transcript server listens on, used only by tests and
+    #: by a local mock run. Never derived from a webhook body.
+    mock_transcript_base_url: str = ""
+
     # ---------- Remote-media / recording boundary (M2.4+) ----------
     #: Master switch for accepting *provider-supplied* recordings. M2 is
     #: record-disabled end to end, so this is False and the service refuses to
@@ -107,6 +138,28 @@ class Settings(BaseSettings):
     # ------------------------------------------------------------------ #
     # Validators
     # ------------------------------------------------------------------ #
+    @field_validator("transcript_allowed_hosts", mode="before")
+    @classmethod
+    def _clean_allowed_hosts(cls, value: object) -> object:
+        """Normalise the allow-list and refuse anything that is not a bare host.
+
+        Wildcards are rejected outright rather than expanded: a settings value
+        like ``*.example.com`` is almost always a mistake that silently widens
+        the SSRF surface, and an entry with a scheme or a path would never match
+        a hostname anyway.
+        """
+        if isinstance(value, str):
+            value = value.split(",")
+        if not isinstance(value, (list, tuple)):
+            return []
+        cleaned: list[str] = []
+        for item in value:
+            host = str(item).strip().lower().strip(".")
+            if not host or "*" in host or "/" in host or ":" in host:
+                continue
+            cleaned.append(host)
+        return cleaned
+
     @field_validator("cors_origins", mode="before")
     @classmethod
     def _split_origins(cls, value: object) -> object:

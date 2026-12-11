@@ -8,6 +8,7 @@ from fastapi import APIRouter, Depends, Query, status
 from sqlalchemy.orm import Session
 
 from app.api.deps import serialise_answer, serialise_call
+from app.config import settings
 from app.db import get_db
 from app.domain_enums import ReviewStatus
 from app.domain_enums import CallJobKind
@@ -306,7 +307,13 @@ def reconcile_call(call_id: int, db: Session = Depends(get_db)) -> CallReconcile
 
     call = service.get_call(db, call_id)
     result = reconciliation.reconcile_call(
-        db, get_call_adapter(), call, source="manual", actor="local-hr-user"
+        db,
+        get_call_adapter(),
+        call,
+        source="manual",
+        actor="local-hr-user",
+        transcript_fetch_enabled=settings.transcript_fetch_enabled,
+        transcript_allowed_hosts=settings.transcript_allowed_hosts,
     )
     db.commit()
     return CallReconcileResponse(

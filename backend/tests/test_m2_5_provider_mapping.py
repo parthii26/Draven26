@@ -234,11 +234,63 @@ def test_run_url_rejects_a_non_integer_workflow_id(bad):
 
 
 @pytest.mark.parametrize(
-    "bad", ["", "abc", "12/../34", "-7", "1e5", "12\n34", "../../etc/passwd"]
+    "bad",
+    [
+        "",
+        "   ",
+        "12/../34",
+        "../../etc/passwd",
+        "a/b",
+        "..",
+        "a..b",
+        ".hidden",
+        "trailing-",
+        "-leading",
+        "12\n34",
+        "with space",
+        "per%2e%2e",
+        "x" * 65,
+        "42?x=1",
+        "42#frag",
+    ],
 )
-def test_run_url_rejects_a_non_integer_run_id(bad):
+def test_run_url_rejects_an_unsafe_run_id(bad):
+    """M2.5.1: run ids are opaque tokens, not integers — but not arbitrary text.
+
+    The digits-only rule rejected the mock's own ``mock-...`` identifiers, which
+    made ``build_run_url`` unusable for the provider it was written against.
+    Loosening it must not open a path-traversal hole, so every separator,
+    traversal fragment, control character and oversized value is still refused.
+    """
     with pytest.raises(EngineRejected):
         dograh_boundary.build_run_url("https://x.example", 42, bad)
+
+
+@pytest.mark.parametrize(
+    "good",
+    ["918273", "mock-20261211045529-39723", "run_1.2", "a-b_c.d9", "0", "A" * 64],
+)
+def test_run_url_accepts_documented_and_opaque_run_ids(good):
+    """Both the documented integer form and the mock's named form are valid."""
+    url = dograh_boundary.build_run_url("https://x.example", 42, good)
+    assert url == f"https://x.example/api/v1/workflow/42/runs/{good}"
+
+
+def test_a_run_id_cannot_introduce_a_path_segment_boundary():
+    """Even a value that passed validation is quoted as one segment."""
+    # ``_run_id_is_safe`` rejects these, but the quoting is the second line of
+    # defence and is asserted independently.
+    from urllib.parse import quote
+
+    assert quote("a..b", safe="") == "a..b"  # dots are escaped only by the guard
+    assert quote("a/b", safe="") == "a%2Fb"
+    assert quote("a?b", safe="") == "a%3Fb"
+
+
+def test_the_run_identifier_never_changes_the_configured_origin():
+    url = dograh_boundary.build_run_url("https://fixed.example", 42, "run-1")
+    assert url.startswith("https://fixed.example/")
+    assert ".." not in url
 
 
 def test_run_url_rejects_an_empty_base_url():

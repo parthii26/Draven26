@@ -175,6 +175,14 @@ class EngineRunSnapshot:
     #: candidate speech a second time. ``None`` when no payload was seen.
     provider_payload_digest: Optional[str] = None
 
+    #: The canonical transcript location, taken from the **fetched run result** and
+    #: never from a notification body. The reconciler may retrieve it through
+    #: :mod:`app.adapters.transcript_fetch`, which enforces the host allow-list.
+    #:
+    #: ``None`` means the provider returned no location (or an unusable one). It
+    #: never means "the transcript was empty".
+    transcript_url: Optional[str] = None
+
     @property
     def is_terminal(self) -> bool:
         return self.status.is_final

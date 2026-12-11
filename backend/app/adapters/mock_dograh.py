@@ -382,6 +382,32 @@ class _RunStore:
 #: adapter objects in one process must see the same runs.
 _RUN_STORE = _RunStore()
 
+#: When set, the simulated provider publishes transcript URLs on this origin
+#: instead of resolving documents in-process. The reconciler then retrieves the
+#: transcript over **real HTTPS** through the SSRF guard, exercising the same path
+#: a live provider would use.
+#:
+#: Set only from test code (see ``tests/test_m2_5_1_transcript_retrieval.py``).
+#: Deliberately not a settings field: a value that could be pointed at an
+#: arbitrary origin from configuration would defeat the host allow-list.
+_transcript_base_url: Optional[str] = None
+
+
+def set_mock_transcript_base_url(base_url: Optional[str]) -> None:
+    """Publish mock transcript URLs on ``base_url`` (``None`` = in-process).
+
+    Test helper. When this is set, ``fetch_run`` returns a snapshot carrying a
+    real ``transcript_url`` and **no inline turns**, which is what makes the
+    reconciler take the retrieval path.
+    """
+    global _transcript_base_url
+    _transcript_base_url = base_url.strip() if base_url else None
+
+
+def get_mock_transcript_base_url() -> Optional[str]:
+    return _transcript_base_url
+
+
 #: Transcript documents, keyed by run id. Stands in for the provider's download
 #: endpoint: ``fetch_run`` resolves ``transcript_url`` through here, so transcript
 #: ingestion follows the documented path (URL -> document -> turns) without any
@@ -612,12 +638,24 @@ class MockDograhAdapter(CallEngineAdapter):
         #    when a transcript has not been produced.
         snapshot = dograh_boundary.normalise_run(run.payload, run.external_call_id)
 
-        document = _TRANSCRIPT_STORE.get(run.external_call_id)
-        turns = (
-            dograh_boundary.turns_from_payload({"transcript": document})
-            if document is not None
-            else []
-        )
+        # In URL mode the provider hands back a location, not a document. Withholding
+        # the inline turns is what forces the reconciler to actually retrieve them;
+        # returning both would silently keep the in-process path alive and the
+        # wired fetch would never run.
+        if _transcript_base_url is not None:
+            turns: list = []
+            transcript_url = (
+                f"{_transcript_base_url.rstrip('/')}/api/v1/public/download/workflow/"
+                f"tok_{run.external_call_id}/transcript"
+            )
+        else:
+            document = _TRANSCRIPT_STORE.get(run.external_call_id)
+            turns = (
+                dograh_boundary.turns_from_payload({"transcript": document})
+                if document is not None
+                else []
+            )
+            transcript_url = run.payload.get("transcript_url")
 
         return EngineRunSnapshot(
             external_call_id=run.external_call_id,
@@ -638,6 +676,7 @@ class MockDograhAdapter(CallEngineAdapter):
             provider_workflow_id=snapshot.provider_workflow_id,
             echoed_draven_call_id=snapshot.echoed_draven_call_id,
             provider_payload_digest=snapshot.provider_payload_digest,
+            transcript_url=transcript_url,
         )
 
     # ------------------------------------------------------------------ #
@@ -958,6 +997,8 @@ __all__ = [
     "SIMULATED_NOTICE",
     "SIMULATION_BANNER",
     "SIMULATION_PROVIDER",
+    "get_mock_transcript_base_url",
+    "set_mock_transcript_base_url",
     "get_call_adapter",
     "reset_adapter_singleton",
     "force_completed",

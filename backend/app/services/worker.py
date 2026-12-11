@@ -30,7 +30,7 @@ import logging
 import threading
 import uuid
 from datetime import datetime, timezone
-from typing import Optional
+from typing import Optional, Sequence
 
 from sqlalchemy import select
 from sqlalchemy.orm import Session
@@ -42,6 +42,7 @@ from app.adapters.base import (
     EngineUnavailable,
     InitiateCallRequest,
 )
+from app.adapters.transcript_fetch import DEFAULT_TLS_PORTS
 from app.config import settings
 from app.db import session_scope
 from app.domain_enums import (
@@ -66,9 +67,27 @@ def _utcnow() -> datetime:
 class CallWorker:
     """Polls the durable queue and executes jobs."""
 
-    def __init__(self, *, adapter=None, worker_id: Optional[str] = None) -> None:
+    def __init__(
+        self,
+        *,
+        adapter=None,
+        worker_id: Optional[str] = None,
+        transcript_fetch_enabled: Optional[bool] = None,
+        transcript_allowed_hosts: Optional[Sequence[str]] = None,
+        transcript_fetch=None,
+        transcript_allowed_ports: Optional[Sequence[Optional[int]]] = None,
+    ) -> None:
         self._adapter = adapter
         self.worker_id = worker_id or f"worker-{uuid.uuid4().hex[:8]}"
+
+        # Transcript retrieval is configured from settings by default. The
+        # overrides exist so a test can exercise the real transport against a
+        # local fixture server without changing global settings for the whole
+        # process. None means "use settings".
+        self._transcript_fetch_enabled = transcript_fetch_enabled
+        self._transcript_allowed_hosts = transcript_allowed_hosts
+        self._transcript_fetch = transcript_fetch
+        self._transcript_allowed_ports = transcript_allowed_ports
         self._thread: Optional[threading.Thread] = None
         self._stop = threading.Event()
 
@@ -306,6 +325,7 @@ class CallWorker:
             expected_run_id=result.external_call_id,
             source="worker",
             actor=self.worker_id,
+            **self._transcript_options(),
         )
 
         if outcome.applied:
@@ -323,9 +343,41 @@ class CallWorker:
     # ------------------------------------------------------------------ #
     # Reconcile
     # ------------------------------------------------------------------ #
+    def _transcript_options(self) -> dict:
+        """Retrieval settings for a reconcile call.
+
+        Both reconcile paths — the one right after a dial and the one driven by a
+        webhook job — must pass the same options. They were wired separately at
+        first and drifted, which meant a webhook-triggered reconciliation silently
+        ignored transcript retrieval. One resolver removes that class of bug.
+        """
+        return {
+            "transcript_fetch_enabled": (
+                settings.transcript_fetch_enabled
+                if self._transcript_fetch_enabled is None
+                else self._transcript_fetch_enabled
+            ),
+            "transcript_allowed_hosts": (
+                settings.transcript_allowed_hosts
+                if self._transcript_allowed_hosts is None
+                else self._transcript_allowed_hosts
+            ),
+            "transcript_fetch": self._transcript_fetch,
+            "transcript_allowed_ports": (
+                DEFAULT_TLS_PORTS
+                if self._transcript_allowed_ports is None
+                else self._transcript_allowed_ports
+            ),
+        }
+
     def _execute_reconcile(self, db: Session, job, call: Call) -> bool:
         outcome = reconciliation.reconcile_call(
-            db, self.adapter, call, source="reconciler", actor=self.worker_id
+            db,
+            self.adapter,
+            call,
+            source="reconciler",
+            actor=self.worker_id,
+            **self._transcript_options(),
         )
         if outcome.applied:
             job_service.mark_succeeded(db, job)

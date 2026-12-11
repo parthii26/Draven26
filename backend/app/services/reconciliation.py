@@ -29,7 +29,7 @@ from __future__ import annotations
 
 import json
 import logging
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from typing import Optional, Sequence
 
@@ -38,6 +38,7 @@ from sqlalchemy.orm import Session
 
 from app.adapters.base import EngineRunSnapshot, EngineUnavailable
 from app.adapters.dograh_boundary import redact_payload
+from app.adapters.transcript_fetch import DEFAULT_TLS_PORTS
 from app.domain_enums import (
     ANSWER_PRODUCING_OUTCOMES,
     AiDisclosureStatus,
@@ -45,12 +46,14 @@ from app.domain_enums import (
     CallStatus,
     ExtractionState,
     ReconciliationState,
+    TranscriptState,
     RecordingStatus,
     RecruitmentStatus,
     ScreeningReviewState,
 )
 from app.models import Application, Call, Candidate, ScreeningQuestion
 from app.services import audit, call_lifecycle, extraction, transcripts
+from app.services import transcript_retrieval
 from app.services.withdrawal import WithdrawalResult
 from app.services.applications import change_status
 from app.schemas.candidates import StatusChangeRequest
@@ -289,6 +292,10 @@ def reconcile_call(
     expected_run_id: Optional[str] = None,
     source: str = "reconciler",
     actor: str = "system",
+    transcript_fetch_enabled: bool = False,
+    transcript_allowed_hosts: Sequence[str] = (),
+    transcript_fetch=None,
+    transcript_allowed_ports: Sequence[Optional[int]] = DEFAULT_TLS_PORTS,
 ) -> ReconcileResult:
     """Fetch the canonical result for a call and apply it.
 
@@ -482,7 +489,41 @@ def reconcile_call(
         )
 
     # ---- 6. Transcript, then answers, from the canonical snapshot. ----
+    #
+    # If the canonical result offers a ``transcript_url`` and no inline turns,
+    # retrieve it through the SSRF guard *before* ingestion, and ingest the turns
+    # that came back. Ingestion itself is unchanged: it still takes a canonical
+    # snapshot and remains idempotent, so a retried reconciliation cannot
+    # duplicate a line.
+    #
+    # The URL comes from ``snapshot``, which the adapter built from the fetched
+    # provider result. A notification body never reaches this point.
+    snapshot, retrieval = _maybe_retrieve_transcript(
+        snapshot,
+        enabled=transcript_fetch_enabled,
+        allowed_hosts=transcript_allowed_hosts,
+        fetch=transcript_fetch,
+        allowed_ports=transcript_allowed_ports,
+    )
+
     transcript_summary = transcripts.ingest_transcript(db, call, snapshot)
+
+    if retrieval.state == "failed":
+        # Record why the conversation is missing. A security rejection is final;
+        # a transient failure leaves the call reconcilable so the existing job
+        # retry can pick it up.
+        call.transcript_state = TranscriptState.FAILED.value
+        if not retrieval.retryable:
+            call.failure_reason = (
+                "The provider's transcript location was rejected by this "
+                "application's security policy."
+            )
+        logger.warning(
+            "Call %s: transcript retrieval %s (%s)",
+            call.id,
+            retrieval.state,
+            retrieval.detail,
+        )
     questions = _questions_for_call(db, call)
 
     outcome = snapshot.outcome or CallOutcome.PARTIAL_SCREENING
@@ -621,8 +662,52 @@ def reconcile_call(
         call_outcome=call.call_outcome,
         transcript_entries=int(transcript_summary.get("entries", 0)),
         answers_stored=int(answer_summary.get("stored", 0)),
-        details={"transcript": transcript_summary, "answers": answer_summary},
+        details={
+            "transcript": transcript_summary,
+            "answers": answer_summary,
+            "retrieval": {
+                "state": retrieval.state,
+                "detail": retrieval.detail,
+                "retryable": retrieval.retryable,
+                "attempts": retrieval.attempts,
+            },
+        },
     )
+
+
+def _maybe_retrieve_transcript(
+    snapshot: EngineRunSnapshot,
+    *,
+    enabled: bool,
+    allowed_hosts: Sequence[str],
+    fetch=None,
+    allowed_ports: Sequence[Optional[int]] = DEFAULT_TLS_PORTS,
+):
+    """Return ``(snapshot, RetrievalOutcome)``, retrieving a transcript if needed.
+
+    Inline turns always win: a provider that already inlined its transcript needs
+    no network call, and making one anyway would be an SSRF surface bought for
+    nothing.
+    """
+    # Note the deliberate absence of a "should we fetch?" short-circuit here.
+    # An earlier version skipped whenever inline turns were absent, which meant a
+    # URL that failed validation was reported as ``skipped`` rather than
+    # ``failed``. The policy layer decides — it returns ``skipped`` only when there
+    # genuinely was nothing to do — so a rejected URL is always a visible failure.
+    outcome = transcript_retrieval.retrieve_transcript(
+        snapshot,
+        enabled=enabled,
+        allowed_hosts=allowed_hosts,
+        fetch=fetch,
+        allowed_ports=allowed_ports,
+    )
+    if not outcome.retrieved:
+        return snapshot, outcome
+
+    # ``replace`` keeps every other field — status, disclosure, provenance — and
+    # swaps only the turns. Ingesting the original snapshot would have written an
+    # empty transcript while reporting success.
+    return replace(snapshot, turns=list(outcome.turns)), outcome
 
 
 def _redacted_snapshot(snapshot: EngineRunSnapshot) -> Optional[str]:

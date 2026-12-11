@@ -151,9 +151,15 @@ def _reset_mock_engine():
     """Clear the mock provider's in-process run store between tests."""
     from app.adapters.mock_dograh import reset_adapter_singleton, reset_mock_store
 
+    from app.adapters.mock_dograh import set_mock_transcript_base_url
+
     reset_mock_store()
     reset_adapter_singleton()
+    set_mock_transcript_base_url(None)
     yield
+    # Restore in-process transcript mode: a test that switched to URL mode must
+    # not leave the next test talking to a fixture server that has been torn down.
+    set_mock_transcript_base_url(None)
     reset_mock_store()
     reset_adapter_singleton()
 

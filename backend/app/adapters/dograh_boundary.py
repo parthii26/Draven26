@@ -45,6 +45,7 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+from urllib.parse import quote
 from typing import Any, Callable, Mapping, Optional, Protocol, Sequence
 
 from app.adapters.base import (
@@ -62,11 +63,48 @@ from app.domain_enums import AiDisclosureStatus, CallOutcome, CallStatus
 #: Provider name stored in ``Call.call_provider`` when this boundary is used.
 DOGRAH_PROVIDER = "dograh"
 
-#: Only digits are ever accepted as a run id. Anything else is rejected before a
-#: URL is built, so the path cannot be redirected.
-_RUN_ID_PATTERN = re.compile(r"^[0-9]{1,19}$")
+#: Run ids are **opaque provider identifiers**, not integers.
+#:
+#: Dograh documents an integer run id for the run-details route, but the mock
+#: provider — and any provider that names runs rather than numbering them —
+#: produces ``mock-20261211045529-39723``. M2.5 rejected the mock's own
+#: identifiers, which would have made ``build_run_url`` unusable the moment it
+#: was wired up.
+#:
+#: The rule is therefore "a safe opaque token", not "anything goes":
+#:
+#: * 1–64 characters;
+#: * ASCII letters, digits, hyphen, underscore and dot only;
+#: * must begin and end with an alphanumeric;
+#: * no ``..`` anywhere, so ``a..b`` cannot become a traversal component;
+#: * control characters, spaces, slashes and percent-encodings are excluded by
+#:   the character class rather than by a deny-list, so an encoding this code did
+#:   not anticipate cannot slip through.
+#:
+#: Even a value that somehow passed would still be URL-quoted before it becomes a
+#: path segment, and the origin comes from configuration — never from the value.
+_RUN_ID_PATTERN = re.compile(r"^(?=[A-Za-z0-9])[A-Za-z0-9._-]{0,63}[A-Za-z0-9]$|^[A-Za-z0-9]$")
+_MAX_IDENTIFIER_LENGTH = 64
 
-#: Workflow ids are integers in the run-details path.
+
+def _run_id_is_safe(candidate: str) -> bool:
+    """Shape check plus the two rules a regex cannot express cleanly.
+
+    ``..`` is rejected outright: no legitimate run id contains a doubled dot, and
+    allowing it keeps a traversal fragment one decoding step away from being
+    meaningful. ``.`` may still appear (``run_1.2``), so this is not a blanket ban
+    on dots.
+    """
+    if not _RUN_ID_PATTERN.match(candidate):
+        return False
+    if ".." in candidate:
+        return False
+    return True
+
+#: Workflow ids stay integer-only. The documented run-details route takes an
+#: integer workflow id, and unlike run ids there is no competing format to
+#: support. Kept separate from the run-id rule on purpose: the two identifiers
+#: have different contracts and must not be validated by one shared pattern.
 _WORKFLOW_ID_PATTERN = re.compile(r"^[0-9]{1,19}$")
 
 #: Trigger UUIDs are opaque provider identifiers. Deliberately *not* digits-only:
@@ -232,14 +270,28 @@ def build_run_url(base_url: str, workflow_id: str | int, run_id: str | int) -> s
         )
 
     candidate = str(run_id).strip()
-    if not _RUN_ID_PATTERN.match(candidate):
+    if not candidate:
         raise EngineRejected(
-            "Provider run id must be a plain integer.",
-            detail=f"rejected_run:{run_id!r}",
+            "Provider run id is missing.", detail="missing_run"
+        )
+    if len(candidate) > _MAX_IDENTIFIER_LENGTH:
+        raise EngineRejected(
+            "Provider run id is too long.",
+            detail=f"run_too_long:{len(candidate)}",
+        )
+    if not _run_id_is_safe(candidate):
+        # Never echo the whole value: it is provider-supplied and may be hostile.
+        raise EngineRejected(
+            "Provider run id is not a safe identifier.",
+            detail=f"rejected_run:{candidate[:24]!r}",
         )
 
+    # Quote as a single path segment. ``safe=""`` is deliberate: it also escapes
+    # ``.`` and ``_``-adjacent characters, so no identifier can introduce a path
+    # separator or a traversal sequence even if the pattern above were relaxed.
+    segment = quote(candidate, safe="")
     return (
-        f"{base_url.rstrip('/')}/api/v1/workflow/{workflow}/runs/{candidate}"
+        f"{base_url.rstrip('/')}/api/v1/workflow/{workflow}/runs/{segment}"
     )
 
 
@@ -752,6 +804,26 @@ def _provider_workflow_id(payload: Mapping[str, Any]) -> Optional[str]:
     return None
 
 
+def _transcript_url(payload: Mapping[str, Any]) -> Optional[str]:
+    """The canonical transcript location, or ``None`` if the payload has none.
+
+    Only a string is accepted. An empty string, a non-string, or a value that is
+    obviously not a URL is dropped here rather than passed downstream, so the
+    reconciler's "should I fetch?" question has a clean answer.
+
+    This is **not** validation. The URL has not been checked against the host
+    allow-list at this point, and must not be used until
+    :func:`app.adapters.transcript_fetch.validate_transcript_url` has accepted it.
+    """
+    value = payload.get("transcript_url")
+    if not isinstance(value, str):
+        return None
+    candidate = value.strip()
+    if not candidate or len(candidate) > 2048:
+        return None
+    return candidate
+
+
 def normalise_run(payload: Mapping[str, Any], run_id: str) -> EngineRunSnapshot:
     """Turn a provider run payload into the canonical snapshot.
 
@@ -818,6 +890,9 @@ def normalise_run(payload: Mapping[str, Any], run_id: str) -> EngineRunSnapshot:
         provider_workflow_id=_provider_workflow_id(payload),
         echoed_draven_call_id=_echoed_draven_call_id(payload),
         provider_payload_digest=payload_digest(payload),
+        # Surfaced, never fetched here: normalisation stays pure, and retrieval
+        # is a security operation for ``transcript_fetch``.
+        transcript_url=_transcript_url(payload),
     )
 
 
@@ -840,6 +915,7 @@ def normalise_with_questions(
         source=snapshot.source,
         resolved=snapshot.resolved,
         provider_workflow_id=snapshot.provider_workflow_id,
+        transcript_url=snapshot.transcript_url,
         echoed_draven_call_id=snapshot.echoed_draven_call_id,
         provider_payload_digest=snapshot.provider_payload_digest,
     )
