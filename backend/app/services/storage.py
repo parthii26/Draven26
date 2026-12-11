@@ -41,9 +41,23 @@ def _relative(path: Path) -> str:
 
 
 def write_transcript(
-    call_id: int, transcript_text: str, turns: list[dict[str, Any]]
+    call_id: int,
+    transcript_text: str,
+    turns: list[dict[str, Any]],
+    *,
+    simulated: bool = True,
 ) -> tuple[str, str]:
-    """Persist the transcript as text and JSON. Returns (txt_path, json_path)."""
+    """Persist the transcript as text and JSON. Returns (txt_path, json_path).
+
+    ``simulated`` records where the transcript came from. It defaulted to a
+    hard-coded ``True``, which was accurate while the simulator was the only
+    engine but would have stamped a **real** call's transcript as simulated —
+    an artifact-level lie that survives long after the request that produced it.
+
+    The default stays ``True`` on purpose: any caller that has not been taught to
+    pass a provider is, in practice, the simulator. Callers that know better pass
+    the adapter's ``is_simulated``.
+    """
     directory = call_directory(call_id)
 
     text_path = directory / "transcript.txt"
@@ -52,13 +66,17 @@ def write_transcript(
     json_path = directory / "transcript.json"
     json_path.write_text(
         json.dumps(
-            {"call_id": call_id, "simulated": True, "turns": turns},
+            {"call_id": call_id, "simulated": bool(simulated), "turns": turns},
             indent=2,
             ensure_ascii=False,
         ),
         encoding="utf-8",
     )
-    logger.info("Wrote simulated transcript for call %s", call_id)
+    logger.info(
+        "Wrote %s transcript for call %s",
+        "simulated" if simulated else "provider",
+        call_id,
+    )
     return _relative(text_path), _relative(json_path)
 
 

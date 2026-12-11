@@ -98,12 +98,55 @@ def test_active_status_contradicted_by_is_completed_is_incomplete():
     assert snapshot.status is CallStatus.INCOMPLETE
 
 
-def test_unrecognised_status_with_is_completed_is_incomplete():
+def test_unrecognised_status_with_is_completed_is_completed():
+    """M2.6 changed this from INCOMPLETE to COMPLETED, deliberately.
+
+    Dograh does not send ``status: "completed"``. A finished run reports *how* it
+    ended — ``user_hangup``, ``end_call``, ``call_duration_exceeded`` — and only
+    four values mean failure (``FAILED_CALL_STATUSES``). M2.5 treated every
+    unrecognised reason on a finished run as INCOMPLETE, which would have marked
+    every completed live call incomplete.
+
+    The safety property is preserved: an unrecognised reason on an *unfinished*
+    run still resolves to nothing (see the next test), and the four failure values
+    still become FAILED.
+    """
     payload = dograh_fixtures.build_run_payload(
         gathered={"call_status": "teleported"}
     )
     snapshot = dograh_boundary.normalise_run(payload, "918273")
-    assert snapshot.status is CallStatus.INCOMPLETE
+    assert snapshot.status is CallStatus.COMPLETED
+
+
+def test_an_unrecognised_status_on_an_unfinished_run_is_still_unresolved():
+    """The other half of the rule: unknown + not finished means "keep waiting"."""
+    payload = dograh_fixtures.build_run_payload(
+        gathered={"call_status": "teleported"}, is_completed=False
+    )
+    snapshot = dograh_boundary.normalise_run(payload, "918273")
+    assert snapshot.resolved is False
+
+
+@pytest.mark.parametrize(
+    "reason", ["pipeline_error", "unexpected_error", "failed", "error"]
+)
+def test_the_providers_failure_vocabulary_maps_to_failed(reason):
+    """Values from Dograh's own FAILED_CALL_STATUSES tuple."""
+    payload = dograh_fixtures.build_run_payload(gathered={"call_status": reason})
+    snapshot = dograh_boundary.normalise_run(payload, "918273")
+    assert snapshot.status is CallStatus.FAILED
+
+
+@pytest.mark.parametrize(
+    "reason",
+    ["user_hangup", "end_call", "call_transferred", "call_duration_exceeded",
+     "user_idle_max_duration_exceeded", "voicemail_detected"],
+)
+def test_a_finished_call_reports_how_it_ended_not_that_it_failed(reason):
+    """These are pipecat EndTaskReason values a completed call really produces."""
+    payload = dograh_fixtures.build_run_payload(gathered={"call_status": reason})
+    snapshot = dograh_boundary.normalise_run(payload, "918273")
+    assert snapshot.status is CallStatus.COMPLETED
 
 
 # ===================================================================== #

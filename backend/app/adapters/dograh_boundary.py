@@ -49,6 +49,7 @@ from urllib.parse import quote
 from typing import Any, Callable, Mapping, Optional, Protocol, Sequence
 
 from app.adapters.base import (
+    CallEngineAdapter,
     DialState,
     EngineRejected,
     EngineRunSnapshot,
@@ -58,6 +59,7 @@ from app.adapters.base import (
     InitiateCallRequest,
     InitiationResult,
 )
+from app.adapters.dograh_http import DograhHttpClient
 from app.domain_enums import AiDisclosureStatus, CallOutcome, CallStatus
 
 #: Provider name stored in ``Call.call_provider`` when this boundary is used.
@@ -111,6 +113,19 @@ _WORKFLOW_ID_PATTERN = re.compile(r"^[0-9]{1,19}$")
 #: imposing an integer format on a UUID would reject every valid value (the M2.4
 #: audit flagged the mirror-image mistake of loosening the run-id rule).
 _UUID_PATTERN = re.compile(r"^[A-Za-z0-9_-]{1,128}$")
+
+#: The provider's own failure vocabulary.
+#:
+#: Verified from ``api/db/workflow_run_client.py``:
+#: ``FAILED_CALL_STATUSES = ("error", "failed", "pipeline_error", "unexpected_error")``.
+#: A run whose ``gathered_context.call_status`` is any of these failed. A run that
+#: is otherwise ``is_completed`` **succeeded** and merely reports how it ended
+#: (``user_hangup``, ``end_call``, ``call_duration_exceeded``, ...), which is the
+#: distinction M2.6 had to add: without it every completed live call would have
+#: been recorded ``INCOMPLETE``.
+FAILED_CALL_STATUSES: frozenset[str] = frozenset(
+    {"error", "failed", "pipeline_error", "unexpected_error"}
+)
 
 #: Provider statuses → Draven call states.
 #:
@@ -442,10 +457,23 @@ def determine_status(
         return mapped, f"in-progress:{raw_status}"
 
     if isinstance(raw_status, str) and raw_status.strip():
-        # A status the provider sent but Draven does not recognise. If the run
-        # also says it finished, this is an unclassifiable result, not a failure.
+        normalised = raw_status.strip().lower()
+
+        # The two outcomes M2.6 had to separate. A finished run reports *how* it
+        # ended, not whether it succeeded, so only the provider's explicit failure
+        # vocabulary may become FAILED.
         if completed_flag is True:
-            return CallStatus.INCOMPLETE, f"unrecognised-status:{raw_status}"
+            if normalised in FAILED_CALL_STATUSES:
+                return CallStatus.FAILED, f"failed-status:{raw_status}"
+            # ``user_hangup``, ``end_call``, ``call_duration_exceeded`` and every
+            # other non-failure reason mean the call ran and finished.
+            return CallStatus.COMPLETED, f"completed-with-reason:{raw_status}"
+
+        if normalised in FAILED_CALL_STATUSES:
+            # A failure reason on an unfinished run: the pipeline died mid-call.
+            return CallStatus.FAILED, f"failed-status-in-progress:{raw_status}"
+
+        # Unrecognised and not finished: still running, nothing may be applied.
         return None, f"unrecognised-status-in-progress:{raw_status}"
 
     if completed_flag is True:
@@ -973,24 +1001,31 @@ def map_initiate_status(code: int, body: Mapping[str, Any]) -> DialState:
     return DialState.UNKNOWN
 
 
-class DograhAdapter:
-    """Inert boundary object.
+class DograhAdapter(CallEngineAdapter):
+    """The real provider adapter, built on the verified API contracts.
 
-    It implements nothing callable in M2.5: every method raises
-    :class:`EngineUnavailable` stating that the provider is not activated. It is
-    registered so the *registry* has a shape to grow into, and so tests can prove
-    that selecting it does not quietly succeed.
+    Every method maps onto an endpoint that exists in the Dograh source; nothing
+    here is invented. Where a capability is missing, the method raises rather than
+    pretending — the most important example is :meth:`cancel`.
 
-    Its normalisation helpers above *are* live, and are exercised both directly
-    by fixtures and through :class:`~app.adapters.mock_dograh.MockDograhAdapter`,
-    which returns payloads in the documented shape so the mapping, identifiers
-    and reconciliation paths are all tested without a provider.
+    What it does **not** do
+    -----------------------
+    * It never places a call unless :func:`_assert_activated` passes, which
+      requires ``CALL_PROVIDER=dograh`` **and** ``DOGRAH_ENABLED=true`` **and** a
+      complete configuration.
+    * It never falls back to the simulator. A failed provider call is a visible
+      error, because a silent fallback would produce a "completed" screening that
+      no telephone call ever backed.
+    * It never writes to the database. Persisting the run id is the caller's job,
+      so the adapter stays free of session management.
     """
 
     name = DOGRAH_PROVIDER
+    #: Not a simulation. If this is ever wrong, the UI banner lies.
     is_simulated = False
+    #: Webhook nodes exist, but delivery is configured inside the workflow.
     supports_webhooks = True
-    #: No verified evidence that a carrier suppresses recording at source.
+    #: No verified proof that recording is suppressed at source.
     recording_suppression_verified = False
 
     def __init__(
@@ -998,43 +1033,285 @@ class DograhAdapter:
         *,
         base_url: str = "",
         api_key: str = "",
-        transport: Optional[HttpTransport] = None,
-        transport_factory: Optional[Callable[[], HttpTransport]] = None,
+        workflow_uuid: str = "",
+        workflow_id: str = "",
+        telephony_configuration_id: Optional[int] = None,
+        from_phone_number_id: Optional[int] = None,
+        timeout: float = 15.0,
+        max_attempts: int = 3,
+        client: Optional["DograhHttpClient"] = None,
+        enabled: bool = True,
     ) -> None:
-        self.base_url = base_url
-        self.api_key = api_key
-        self._transport = transport
-        self._transport_factory = transport_factory
+        self._base_url = base_url
+        self._api_key = api_key
+        self._workflow_uuid = (workflow_uuid or "").strip()
+        self._workflow_id = str(workflow_id or "").strip()
+        self._telephony_configuration_id = telephony_configuration_id
+        self._from_phone_number_id = from_phone_number_id
+        self._enabled = enabled
+        self._client = client
 
-    def _not_activated(self) -> EngineUnavailable:
-        return EngineUnavailable(
-            "The Dograh engine is not activated in M2.5. "
-            "Live provider integration requires a later approved milestone.",
-            detail="provider_not_activated",
+        if client is None and base_url:
+            from app.adapters.dograh_http import DograhHttpClient
+
+            self._client = DograhHttpClient(
+                base_url,
+                api_key=api_key,
+                timeout=timeout,
+                max_attempts=max_attempts,
+            )
+
+    # ------------------------------------------------------------------ #
+    # Configuration
+    # ------------------------------------------------------------------ #
+    @classmethod
+    def from_settings(cls, settings=None) -> "DograhAdapter":
+        """Build an adapter from application settings.
+
+        ``enabled`` is passed through rather than inferred, so a caller holding an
+        unconfigured adapter can still ask it what is wrong without the
+        constructor refusing to exist.
+        """
+        if settings is None:
+            from app.config import settings as _settings
+
+            settings = _settings
+        return cls(
+            base_url=settings.dograh_base_url,
+            api_key=settings.dograh_api_key,
+            workflow_uuid=settings.dograh_workflow_uuid,
+            workflow_id=settings.dograh_workflow_id,
+            telephony_configuration_id=settings.dograh_telephony_configuration_id,
+            from_phone_number_id=settings.dograh_from_phone_number_id,
+            timeout=settings.dograh_timeout_seconds,
+            max_attempts=settings.dograh_max_attempts,
+            enabled=settings.dograh_enabled,
         )
 
-    def initiate(self, request: InitiateCallRequest) -> InitiationResult:
-        raise self._not_activated()
+    def configuration_problems(self) -> list[str]:
+        """Why this adapter cannot dial, in plain language. Empty when ready."""
+        problems: list[str] = []
+        if not self._enabled:
+            problems.append("DOGRAH_ENABLED is false.")
+        if not self._base_url:
+            problems.append("DOGRAH_BASE_URL is empty.")
+        if not self._api_key:
+            problems.append("DOGRAH_API_KEY is empty.")
+        if not self._workflow_uuid:
+            problems.append("DOGRAH_WORKFLOW_UUID is empty.")
+        elif not _UUID_PATTERN.match(self._workflow_uuid):
+            problems.append("DOGRAH_WORKFLOW_UUID is not a valid identifier.")
+        if not self._workflow_id:
+            problems.append("DOGRAH_WORKFLOW_ID is empty.")
+        elif not _WORKFLOW_ID_PATTERN.match(self._workflow_id):
+            problems.append("DOGRAH_WORKFLOW_ID must be an integer.")
+        if self._client is None:
+            problems.append("No HTTP client is configured.")
+        return problems
 
-    def fetch_run(self, external_call_id: str) -> EngineRunSnapshot:
-        raise self._not_activated()
+    def capability_report(self) -> dict[str, object]:
+        """What this provider can and cannot do, for the operator.
+
+        Deliberately explicit about the gaps: an operator reading this should not
+        be able to conclude that mid-call withdrawal is supported.
+        """
+        return {
+            "provider": DOGRAH_PROVIDER,
+            "activated": not self.configuration_problems(),
+            "problems": self.configuration_problems(),
+            "supports": {
+                "trigger_call": True,
+                "fetch_run": True,
+                "webhooks": True,
+                "transcript_url": True,
+                "recording_url": True,
+            },
+            "unsupported": {
+                "terminate_call": (
+                    "No documented API ends a live voice call. `end_call` is a "
+                    "workflow tool executed inside Dograh's own pipeline, not an "
+                    "HTTP endpoint."
+                ),
+                "disclosure_signal": (
+                    "Dograh exposes no disclosure or consent field. A workflow must "
+                    "emit one via extraction_variables and its webhook template; "
+                    "until it does, disclosure resolves to UNKNOWN and screening "
+                    "cannot be completed."
+                ),
+                "recording_suppression_proof": (
+                    "No documented way to prove recording was suppressed for a "
+                    "specific call. recording_url is null when absent, which is "
+                    "consistent with suppression but not proof of it."
+                ),
+            },
+            "recording_suppression_verified": self.recording_suppression_verified,
+        }
+
+    def _assert_activated(self) -> None:
+        problems = self.configuration_problems()
+        if problems:
+            raise EngineUnavailable(
+                "The Dograh provider is not fully configured: " + "; ".join(problems),
+                detail="provider_not_configured",
+            )
+
+    # ------------------------------------------------------------------ #
+    # Lifecycle
+    # ------------------------------------------------------------------ #
+    def initiate(self, request: InitiateCallRequest) -> InitiationResult:
+        """Trigger one outbound call.
+
+        Returns as soon as the provider accepts the request. The conversation runs
+        on Dograh's side; Draven reconciles later from the canonical run result.
+        Nothing about the conversation is awaited here.
+        """
+        from app.adapters.dograh_http import ProviderTransportError
+
+        self._assert_activated()
+        assert self._client is not None  # narrowed by _assert_activated
+
+        body = build_initiate_body(
+            request,
+            telephony_configuration_id=self._telephony_configuration_id,
+            from_phone_number_id=self._from_phone_number_id,
+        )
+
+        # The URL comes from the boundary helper — the single source of truth for
+        # the documented route — and the client verifies it stays on the configured
+        # origin before sending anything.
+        trigger_url = build_trigger_url(self._base_url, self._workflow_uuid)
+
+        try:
+            response = self._client.request_url("POST", trigger_url, body=body)
+        except ProviderTransportError as exc:
+            # A transport failure on a *trigger* means the call may or may not
+            # have been placed. That is UNKNOWN, never "rejected": retrying could
+            # dial the candidate twice.
+            if exc.status_code is None:
+                raise EngineUnavailable(
+                    "The provider did not confirm the call was started.",
+                    detail=f"trigger:{exc.detail or 'transport'}",
+                ) from exc
+            raise EngineUnavailable(
+                "The provider is temporarily unavailable; the call state is unknown.",
+                detail=f"trigger:status:{exc.status_code}",
+            ) from exc
+
+        dial_state = map_initiate_status(response.status_code, response.body)
+
+        if response.status_code in (401, 403):
+            raise EngineRejected(
+                "The provider rejected the API credentials.",
+                detail=f"auth:{response.status_code}",
+            )
+        if response.status_code == 404:
+            raise EngineRejected(
+                "The provider has no such workflow, or it is not published.",
+                detail="workflow_not_found",
+            )
+        if response.status_code == 422:
+            raise EngineRejected(
+                "The provider rejected the call parameters.",
+                detail="validation",
+            )
+        if response.status_code == 400:
+            raise EngineRejected(
+                "The provider refused to dial (telephony not configured, or the "
+                "call failed to start).",
+                detail="rejected_400",
+            )
+
+        result = normalise_trigger_response(
+            response.body, provider_workflow_id=self._workflow_id or None
+        )
+
+        # ``normalise_trigger_response`` reports UNKNOWN when the body carried no
+        # run id, which is the safe reading: a call may have been placed and we
+        # cannot address it.
+        if result.dial_state is DialState.UNKNOWN:
+            return result
+
+        return result
+
+    def fetch_run(self, external_call_id: str) -> "EngineRunSnapshot":
+        """Retrieve the canonical run result and normalise it.
+
+        This is the only source of screening answers. The URL is built from the
+        configured workflow id and the provider-issued run id, both validated by
+        :func:`build_run_url`, so neither can alter the destination.
+        """
+        from app.adapters.dograh_http import ProviderTransportError
+
+        self._assert_activated()
+        assert self._client is not None
+
+        if not self._workflow_id:
+            raise EngineUnavailable(
+                "No workflow id is configured, so the run cannot be addressed.",
+                detail="missing_workflow_id",
+            )
+
+        # Raises EngineRejected for an unsafe identifier — before any request.
+        url = build_run_url(self._base_url, self._workflow_id, external_call_id)
+        run_id = str(url).rsplit("/", 1)[-1]
+
+        try:
+            response = self._client.request_url("GET", url)
+        except ProviderTransportError as exc:
+            raise EngineUnavailable(
+                "The provider result could not be retrieved.",
+                detail=f"fetch:{exc.detail or 'transport'}",
+            ) from exc
+
+        if response.status_code == 404:
+            raise EngineUnavailable(
+                "The provider has no record of that run yet.",
+                detail="run_not_found",
+            )
+        if response.status_code in (401, 403):
+            raise EngineRejected(
+                "The provider rejected the API credentials.",
+                detail=f"auth:{response.status_code}",
+            )
+        if not response.ok:
+            raise EngineUnavailable(
+                "The provider returned an unusable response for the run.",
+                detail=f"status:{response.status_code}",
+            )
+
+        return normalise_run(response.body, run_id)
 
     def cancel(self, external_call_id: str, *, reason: str = "") -> bool:
-        raise self._not_activated()
+        """Not supported, and deliberately not faked.
 
-    def build_transcript(self, snapshot: EngineRunSnapshot) -> list[EngineTurn]:
+        There is **no documented Dograh API that terminates a live voice call**.
+        ``end_call`` is a workflow tool that runs inside Dograh's own pipeline; the
+        only cancel route in the repository belongs to the workflow *builder's*
+        text-run runtime, not to telephony.
+
+        This method therefore raises rather than returning ``True``. A ``cancel``
+        that updated only Draven's database would leave the provider call running
+        while telling the candidate's record that it stopped — the exact failure
+        mode the product policy forbids.
+        """
+        raise EngineRejected(
+            "This provider exposes no documented way to terminate a live call.",
+            detail="termination_unsupported",
+        )
+
+    # ------------------------------------------------------------------ #
+    # Result construction
+    # ------------------------------------------------------------------ #
+    def build_transcript(self, snapshot: "EngineRunSnapshot") -> list["EngineTurn"]:
         return sorted(snapshot.turns, key=lambda turn: turn.index)
 
-    def extract_answers(
-        self, snapshot: EngineRunSnapshot, questions: Sequence[dict]
-    ) -> list[ExtractedAnswer]:
+    def extract_answers(self, snapshot, questions):  # type: ignore[override]
         return list(snapshot.answers)
 
     def disclosure_message(self, job_title: str = "") -> str:
         from app.adapters.conversation import disclosure_text
 
         return disclosure_text(job_title, recording_permitted=False)
-
 
 __all__ = [
     "DOGRAH_PROVIDER",

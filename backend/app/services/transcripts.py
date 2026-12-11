@@ -165,7 +165,9 @@ def ingest_transcript(
     rendered = render_text(turns, is_simulated=simulated)
 
     try:
-        txt_path, _json_path = storage.write_transcript(call.id, rendered, turns_payload)
+        txt_path, _json_path = storage.write_transcript(
+            call.id, rendered, turns_payload, simulated=simulated
+        )
         call.transcript_path = txt_path
     except OSError:
         logger.warning("Could not write transcript file for call %s", call.id)

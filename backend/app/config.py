@@ -9,15 +9,29 @@ application behaves identically regardless of the shell's working directory.
 
 from __future__ import annotations
 
+import re
 from functools import lru_cache
 from pathlib import Path
-from typing import Annotated, List
+from typing import Annotated, List, Optional
 
 from pydantic import Field, field_validator
 from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
 
 # backend/app/config.py -> backend/
 BACKEND_DIR: Path = Path(__file__).resolve().parent.parent
+
+#: Every call-engine name ``CALL_PROVIDER`` may take.
+#:
+#: Adding a name here does **not** activate it: the adapter factory and
+#: ``Settings.dograh_is_activated`` decide separately, and ``dograh`` additionally
+#: requires ``DOGRAH_ENABLED=true`` plus complete configuration. The allow-list
+#: exists so an unknown or misspelled provider is refused at startup rather than
+#: silently falling back to the simulator.
+ALLOWED_CALL_PROVIDERS: frozenset[str] = frozenset({"mock", "dograh"})
+
+#: Shape check for the workflow Agent UUID. Deliberately not digits-only: the
+#: trigger UUID is an opaque identifier and an integer format would reject it.
+_UUID_PATTERN = re.compile(r"^[A-Za-z0-9_-]{8,128}$")
 
 
 class Settings(BaseSettings):
@@ -43,7 +57,13 @@ class Settings(BaseSettings):
     sql_echo: bool = False
 
     # ---------- CORS ----------
-    cors_origins: List[str] = Field(
+    #: ``NoDecode`` for the same reason as ``transcript_allowed_hosts`` below:
+    #: ``pydantic-settings`` JSON-decodes list fields before validators run, so the
+    #: comma-separated value this project's own ``.env.example`` documents
+    #: (``http://localhost:3000,http://127.0.0.1:3000``) raised ``SettingsError`` at
+    #: import time. That made a clean checkout fail to start when the example file
+    #: was copied verbatim — the one configuration everyone follows.
+    cors_origins: Annotated[List[str], NoDecode] = Field(
         default_factory=lambda: ["http://localhost:3000", "http://127.0.0.1:3000"]
     )
 
@@ -88,8 +108,33 @@ class Settings(BaseSettings):
     #: receiver's authentication check, which is only safe because the receiver
     #: never trusts payload content (see the webhook module).
     dograh_webhook_secret: str = ""
-    #: API key for the authenticated provider pull. Deliberately unset in M2.
+    #: API key for the authenticated provider pull. Deliberately unset.
     dograh_api_key: str = ""
+
+    # ---- Dograh activation (M2.6) ------------------------------------
+    #: Master switch. **False by default.** Setting ``CALL_PROVIDER=dograh`` is
+    #: not sufficient: without this flag the provider is refused rather than
+    #: attempted, so a typo or an inherited environment variable can never start
+    #: dialling real numbers.
+    dograh_enabled: bool = False
+    #: The workflow's **Agent UUID**, used to build the trigger URL. This is not
+    #: the API Trigger node's ``trigger_path``; the two routes are different.
+    dograh_workflow_uuid: str = ""
+    #: The integer workflow id used in the run-details route. The trigger
+    #: response does not carry it, so it must be configured — it is never
+    #: inferred from a payload.
+    dograh_workflow_id: str = ""
+    #: Telephony configuration id for the outbound call. Optional: Dograh falls
+    #: back to the organisation default, which silently changes the caller ID, so
+    #: it is better to set it.
+    dograh_telephony_configuration_id: Optional[int] = None
+    #: Caller-ID number id within that configuration. Optional for the same reason.
+    dograh_from_phone_number_id: Optional[int] = None
+    #: Per-request timeout for the provider API, in seconds.
+    dograh_timeout_seconds: float = 15.0
+    #: Attempts for a *transient* provider failure. Security and validation
+    #: failures are never retried.
+    dograh_max_attempts: int = 3
 
     # ---- Transcript retrieval (M2.5.1, wired) ------------------------
     #: Exact hostnames a provider-supplied transcript URL may point at.
@@ -108,8 +153,8 @@ class Settings(BaseSettings):
     #: ``pydantic-settings`` JSON-decodes any list field *before* validators run,
     #: so ``TRANSCRIPT_ALLOWED_HOSTS=a.test,b.test`` would fail to parse. With
     #: ``NoDecode`` the raw string reaches the validator below, which splits and
-    #: sanitises it. (``cors_origins`` has the same latent issue; it is left alone
-    #: because changing it is outside this task's scope.)
+    #: sanitises it. ``cors_origins`` above had the same defect and was fixed with
+    #: the same annotation.
     transcript_allowed_hosts: Annotated[List[str], NoDecode] = Field(
         default_factory=lambda: ["files.example.invalid"]
     )
@@ -136,6 +181,69 @@ class Settings(BaseSettings):
     max_upload_mb: int = 10
 
     # ------------------------------------------------------------------ #
+    # Provider activation
+    # ------------------------------------------------------------------ #
+    @property
+    def dograh_is_activated(self) -> bool:
+        """True only when Dograh is the selected provider **and** fully configured.
+
+        Four independent conditions, all required. Each one exists because the
+        failure mode without it is a real call to a real number:
+
+        1. ``CALL_PROVIDER=dograh`` — the operator asked for it.
+        2. ``DOGRAH_ENABLED=true`` — a second, deliberate switch, so copying an
+           env file from another machine cannot start dialling.
+        3. A workflow UUID and an integer workflow id — without both, the trigger
+           URL or the run-details URL cannot be built, and building one from a
+           guessed value is worse than refusing.
+        4. An HTTPS base URL and an API key — without them every request 401s,
+           and a plaintext base URL would leak the key.
+
+        This is a property, not a stored flag, so it cannot drift from the
+        configuration it describes.
+        """
+        return not self.dograh_configuration_problems()
+
+    def dograh_configuration_problems(self) -> list[str]:
+        """Everything missing or malformed for a Dograh call, in plain language.
+
+        Returns an empty list when the provider is fully configured. Callers
+        surface these to the operator instead of a bare "provider unavailable".
+        """
+        problems: list[str] = []
+        if self.call_provider != "dograh":
+            problems.append("CALL_PROVIDER is not 'dograh'.")
+            return problems
+        if not self.dograh_enabled:
+            problems.append("DOGRAH_ENABLED is false; live provider is disabled.")
+
+        base = (self.dograh_base_url or "").strip()
+        if not base:
+            problems.append("DOGRAH_BASE_URL is empty.")
+        elif not base.lower().startswith("https://"):
+            problems.append(
+                "DOGRAH_BASE_URL must be an https:// URL; the API key would "
+                "otherwise travel in plaintext."
+            )
+
+        if not (self.dograh_api_key or "").strip():
+            problems.append("DOGRAH_API_KEY is empty.")
+
+        uuid = (self.dograh_workflow_uuid or "").strip()
+        if not uuid:
+            problems.append("DOGRAH_WORKFLOW_UUID is empty.")
+        elif not _UUID_PATTERN.match(uuid):
+            problems.append("DOGRAH_WORKFLOW_UUID is not a valid UUID-shaped value.")
+
+        wf_id = str(self.dograh_workflow_id or "").strip()
+        if not wf_id:
+            problems.append("DOGRAH_WORKFLOW_ID is empty.")
+        elif not wf_id.isdigit():
+            problems.append("DOGRAH_WORKFLOW_ID must be an integer.")
+
+        return problems
+
+    # ------------------------------------------------------------------ #
     # Validators
     # ------------------------------------------------------------------ #
     @field_validator("transcript_allowed_hosts", mode="before")
@@ -160,12 +268,48 @@ class Settings(BaseSettings):
             cleaned.append(host)
         return cleaned
 
+    @field_validator(
+        "dograh_telephony_configuration_id",
+        "dograh_from_phone_number_id",
+        mode="before",
+    )
+    @classmethod
+    def _empty_int_means_unset(cls, value: object) -> object:
+        """Treat an empty or whitespace value as "not configured".
+
+        ``.env.example`` ships these as ``""`` because the operator must choose
+        whether to set them. Without this, copying the example file verbatim made
+        the application fail to start with an int-parsing error — a trap that only
+        appears on a fresh checkout.
+        """
+        if isinstance(value, str) and not value.strip():
+            return None
+        return value
+
     @field_validator("cors_origins", mode="before")
     @classmethod
     def _split_origins(cls, value: object) -> object:
-        """Accept either a comma-separated string or a list."""
+        """Accept a comma-separated string, a JSON array, or a list.
+
+        Three shapes, because all three reach this validator now that the field is
+        ``NoDecode``: the documented comma-separated form, a JSON array from a
+        deployment tool that emits one, and a real list from a code caller.
+        """
         if isinstance(value, str):
-            return [item.strip() for item in value.split(",") if item.strip()]
+            text = value.strip()
+            if text.startswith("[") and text.endswith("]"):
+                # A JSON array arrives as one string under NoDecode. Parsing it
+                # here keeps the previous behaviour working rather than turning it
+                # into a single origin containing brackets.
+                import json
+
+                try:
+                    parsed = json.loads(text)
+                except ValueError:
+                    parsed = None
+                if isinstance(parsed, list):
+                    return [str(item).strip() for item in parsed if str(item).strip()]
+            return [item.strip() for item in text.split(",") if item.strip()]
         return value
 
     @field_validator("call_provider")
@@ -178,11 +322,11 @@ class Settings(BaseSettings):
         placeholder for the next milestone is already named.
         """
         normalised = value.strip().lower()
-        if normalised != "mock":
+        if normalised not in ALLOWED_CALL_PROVIDERS:
             raise ValueError(
-                f"CALL_PROVIDER={value!r} is not permitted. M2 supports only "
-                "'mock' (simulated calls). Real providers are out of scope "
-                "until a later milestone is explicitly approved."
+                f"CALL_PROVIDER={value!r} is not permitted. Allowed values: "
+                f"{sorted(ALLOWED_CALL_PROVIDERS)}. 'dograh' additionally "
+                "requires DOGRAH_ENABLED=true; it never activates implicitly."
             )
         return normalised
 

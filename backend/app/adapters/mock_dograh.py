@@ -43,6 +43,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Dict, List, Optional, Sequence
 
+from app.adapters.dograh_boundary import DOGRAH_PROVIDER
 from app.adapters.base import (
     CallEngineAdapter,
     DialState,
@@ -977,12 +978,41 @@ _adapter_singleton: Optional[MockDograhAdapter] = None
 def get_call_adapter() -> CallEngineAdapter:
     """Return the configured call engine.
 
-    M2 supports only the mock engine. A later milestone replaces this body with
-    a registry keyed on ``settings.call_provider``; the interface does not change.
+    Selection is by ``settings.call_provider``, validated at startup against
+    :data:`app.config.ALLOWED_CALL_PROVIDERS`, so an unknown name is refused before
+    this function is ever called.
+
+    **There is no fallback.** If ``dograh`` is selected but not fully configured,
+    this raises :class:`EngineUnavailable` with the specific problems. Silently
+    returning the simulator instead is the one behaviour that must never happen: it
+    would present a simulated screening as a real telephone call, and the run would
+    carry ``is_simulated=False`` while doing it.
     """
     global _adapter_singleton
     if _adapter_singleton is None:
-        _adapter_singleton = MockDograhAdapter()
+        from app.config import settings
+
+        provider = (settings.call_provider or "mock").strip().lower()
+
+        if provider == "mock":
+            _adapter_singleton = MockDograhAdapter()
+        elif provider == DOGRAH_PROVIDER:
+            from app.adapters.dograh_boundary import DograhAdapter
+
+            adapter = DograhAdapter.from_settings(settings)
+            problems = adapter.configuration_problems()
+            if problems:
+                raise EngineUnavailable(
+                    "CALL_PROVIDER=dograh, but the provider is not ready: "
+                    + "; ".join(problems),
+                    detail="provider_misconfigured",
+                )
+            _adapter_singleton = adapter
+        else:  # pragma: no cover - config validation makes this unreachable
+            raise EngineUnavailable(
+                f"Unknown call provider {provider!r}.",
+                detail="unknown_provider",
+            )
     return _adapter_singleton
 
 
