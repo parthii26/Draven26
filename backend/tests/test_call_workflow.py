@@ -89,17 +89,23 @@ def test_disclosure_is_the_first_agent_turn(client, ready_application):
     payload = client.get(f"/api/calls/{call['id']}/transcript").json()
 
     agent_turns = [t for t in payload["turns"] if t["speaker"] == "ai_agent"]
-    # The opening is now two agent turns: the greeting ("am I speaking with X?")
-    # and the disclosure. Reading them together is what the candidate hears
-    # before answering anything, so the assertions are on the union - and the
-    # disclosure is bounded to the first two turns, not deferred into the call.
-    opening = " ".join(t["text"].lower() for t in agent_turns[:2])
+    # M3.0 splits the opening into four stages, and the AI disclosure is the
+    # *first* thing said (stage 1), with the permission request at stage 2 and
+    # identity confirmation only at stage 3. So the disclosure is bounded to the
+    # first agent turn alone — a stronger claim than the earlier two-turn union.
+    opening = agent_turns[0]["text"].lower()
 
-    assert "am i speaking with" in opening
-    assert "ai recruitment assistant" in opening or "artificial intelligence" in opening
+    assert "ai recruitment assistant" in opening
     assert "not a person" in opening
-    assert "stop" in opening
+    # Stage 1 must not name the vacancy or the candidate before consent.
+    assert ready_application["job"]["title"].lower() not in opening
     assert call["ai_disclosure_status"] == "disclosed"
+
+    # "Am I speaking with X?" is now stage 3, reached only after permission, and
+    # the permission request itself must carry the right to stop.
+    consent = agent_turns[1]["text"].lower()
+    assert "is it all right for me to continue" in consent
+    assert "stop" in consent
 
 
 def test_answers_are_extracted_for_every_question(client, ready_application):
@@ -224,10 +230,16 @@ def test_mock_engine_is_deterministic(ready_application):
     from app.adapters.mock_dograh import MockDograhAdapter, reset_mock_store
 
     questions = [
-        {"field_key": "notice_period", "question_text": "What is your notice period?",
-         "display_order": 1},
-        {"field_key": "current_ctc", "question_text": "What is your current CTC?",
-         "display_order": 2},
+        {
+            "field_key": "notice_period",
+            "question_text": "What is your notice period?",
+            "display_order": 1,
+        },
+        {
+            "field_key": "current_ctc",
+            "question_text": "What is your current CTC?",
+            "display_order": 2,
+        },
     ]
 
     def answers_for(call_id: int) -> list[str]:

@@ -17,3 +17,9 @@ pydantic==2.14.4
 pydantic-settings==2.16.4
 python-multipart==0.0.34
 openpyxl==3.1.5
+
+# Credential encryption at rest (M3.0 §6). AES-CBC + HMAC-SHA256 via Fernet;
+# see app/security/credentials.py. Added so that a provider credential is never
+# stored in plaintext. Verified offline: the module refuses to operate without a
+# valid 0600 key file rather than falling back to storing a secret in the clear.
+cryptography==51.0.1

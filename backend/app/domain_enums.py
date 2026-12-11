@@ -288,6 +288,11 @@ class CallOutcome(StrEnum):
     FAILED = "failed"
     CANCELLED = "cancelled"
     AI_PROCESSING_WITHDRAWN = "ai_processing_withdrawn"
+    #: The person who answered is not the candidate. Distinct from
+    #: ``not_interested``: nobody refused, and the wrong person may well be
+    #: willing — the call simply reached the wrong human, so no screening
+    #: information may be disclosed and the record must say why it ended.
+    WRONG_PERSON = "wrong_person"
 
     @property
     def label(self) -> str:
@@ -309,6 +314,7 @@ _OUTCOME_LABELS = {
     CallOutcome.FAILED: "Call failed",
     CallOutcome.CANCELLED: "Cancelled",
     CallOutcome.AI_PROCESSING_WITHDRAWN: "AI processing withdrawn by candidate",
+    CallOutcome.WRONG_PERSON: "Wrong person reached",
 }
 
 #: Outcomes that may legitimately carry screening answers into HR review.

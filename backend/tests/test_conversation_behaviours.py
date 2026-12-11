@@ -76,37 +76,81 @@ def _agent(turns) -> list:
 # --------------------------------------------------------------------- #
 # 1. Identify as AI on behalf of the recruiting organisation
 # --------------------------------------------------------------------- #
-def test_behaviour_1_identifies_as_ai_for_the_recruiting_org():
-    turns, _ = _transcript()
-    # The opening is two turns (greeting, then disclosure); read together they are
-    # the mandated greeting. Assert on the union, not on the first turn alone.
-    opening = " ".join(t.text.lower() for t in _agent(turns)[:2])
+def test_behaviour_1_identifies_as_ai_in_the_first_agent_turn():
+    """The disclosure is the *first* thing spoken, not several turns in.
 
-    assert "am i speaking with" in opening
-    assert "ai recruitment assistant" in opening
-    assert "on behalf of the recruitment team" in opening
-    # It must deny being human, not merely avoid claiming to be one.
-    assert "not a person" in opening
-
-
-def test_the_mandated_opening_is_spoken_verbatim_across_two_turns():
-    """The approved script must be delivered as written.
-
-    M2.9 specifies the opening sentence for sentence. It is split across two
-    turns so neither bundles two questions, but concatenated it must equal the
-    mandate exactly — no paraphrase, no dropped clause. Asserting the literal
-    string is what stops a future edit from quietly softening the disclosure.
+    M3.0 requires this: a candidate must know what they are talking to before
+    answering anything, including before confirming that they are the person the
+    call was intended for.
     """
-    from app.adapters.conversation import greeting_text, opening_text
+    turns, _ = _transcript()
+    first = _agent(turns)[0].text.lower()
 
-    spoken = f"{greeting_text('Ravi')} {opening_text('Backend Engineer')}"
-    assert spoken == (
-        "Hello, am I speaking with Ravi? I'm Draven, an AI recruitment assistant "
-        "calling on behalf of the recruitment team, and this call is handled by an "
-        "AI system, not a person. You can ask me to stop at any time, and you can "
-        "ask to speak to a human. I'm calling regarding the Backend Engineer "
-        "opportunity. Is this a convenient time to speak?"
+    assert "this is draven" in first
+    assert "ai recruitment assistant" in first
+    # It must deny being human, not merely avoid claiming to be one.
+    assert "not a person" in first
+    assert "convenient time" in first
+
+
+def test_the_mandated_m3_0_opening_is_spoken_verbatim():
+    """The approved script must be delivered as written, stage by stage.
+
+    M3.0 replaces the M2.9 opening with a four-stage sequence. Asserting the
+    literal strings is what stops a future edit from quietly softening the
+    disclosure or reintroducing the vacancy into stage 1.
+    """
+    from app.adapters.conversation import (
+        STAGE2_CONSENT,
+        stage1_text,
+        stage2_consent_text,
+        stage3_text,
+        stage4_text,
     )
+
+    assert stage1_text() == (
+        "Hello. This is Draven, an AI recruitment assistant calling regarding a "
+        "recruitment opportunity. This call is handled by an AI system, not a "
+        "person. Is this a convenient time to continue?"
+    )
+    assert stage2_consent_text() == " ".join(STAGE2_CONSENT.split())
+    assert stage3_text("Ravi") == "Thank you. Am I speaking with Ravi?"
+    assert stage4_text("Backend Engineer") == (
+        "Thank you. I am calling about the Backend Engineer role. It should take "
+        "about five minutes. I will ask a few questions and note your answers "
+        "down as we go. Are you happy to start?"
+    )
+
+
+def test_stage_one_reveals_neither_the_vacancy_nor_the_candidate():
+    """The whole point of the M3.0 reordering.
+
+    Stage 1 is heard by whoever picked up the phone. Naming either the vacancy or
+    the candidate would confirm confidential information to a stranger before any
+    consent has been given.
+    """
+    from app.adapters.conversation import stage1_text
+
+    spoken = stage1_text().lower()
+    assert "research engineer" not in spoken
+    assert "engineer" not in spoken
+    assert "ravi" not in spoken
+    # Generic on purpose: "a recruitment opportunity", not a named role.
+    assert "recruitment opportunity" in spoken
+
+
+def test_the_four_stages_occur_in_the_mandated_order():
+    turns, _ = _transcript()
+    agent = _agent(turns)
+
+    intro = next(t for t in agent if "this is draven" in t.text.lower())
+    consent = next(t for t in agent if "is it all right for me to continue" in t.text.lower())
+    identity = next(t for t in agent if "am i speaking with" in t.text.lower())
+    vacancy = next(t for t in agent if "i am calling about" in t.text.lower())
+
+    assert intro.index < consent.index, "disclosure must precede the consent request"
+    assert consent.index < identity.index, "identity is confirmed only after consent"
+    assert identity.index < vacancy.index, "the vacancy is named only after identity"
 
 
 def test_the_opening_never_emits_a_blank_name():
@@ -116,16 +160,17 @@ def test_the_opening_never_emits_a_blank_name():
         assert "speaking with there" in greeting_text(empty)
 
 
-def test_behaviour_1_the_ai_is_named_by_the_second_agent_turn():
-    """The disclosure must not be deferred into the call.
+def test_the_ai_is_named_before_the_candidate_says_anything():
+    """Tighter than "by the second turn": by the *first*.
 
-    A candidate who answers the greeting has committed nothing, so the very next
-    agent turn must say what they are talking to. This bounds the disclosure to
-    turn two, which is tighter than "somewhere before the first question".
+    M3.0 moved the disclosure to the opening utterance, so no candidate speech
+    occurs before it. Asserting on transcript position rather than turn count
+    keeps this true however the script is later reordered.
     """
     turns, _ = _transcript()
-    second = _agent(turns)[1].text.lower()
-    assert "ai recruitment assistant" in second
+    first_candidate_index = min(t.index for t in turns if t.speaker == "candidate")
+    disclosure_index = next(t.index for t in turns if "ai recruitment assistant" in t.text.lower())
+    assert disclosure_index < first_candidate_index
 
 
 def test_behaviour_1_disclosure_precedes_every_screening_question():
@@ -138,15 +183,11 @@ def test_behaviour_1_disclosure_precedes_every_screening_question():
     """
     turns, _ = _transcript()
     screening_questions = [
-        t
-        for t in turns
-        if t.speaker == "ai_agent" and t.text.lower().startswith("question about")
+        t for t in turns if t.speaker == "ai_agent" and t.text.lower().startswith("question about")
     ]
     assert screening_questions, "the transcript contains no screening questions"
 
-    disclosure_index = next(
-        t.index for t in turns if "ai recruitment assistant" in t.text.lower()
-    )
+    disclosure_index = next(t.index for t in turns if "ai recruitment assistant" in t.text.lower())
     assert all(t.index > disclosure_index for t in screening_questions)
 
 
@@ -155,11 +196,15 @@ def test_behaviour_1_disclosure_precedes_every_screening_question():
 # --------------------------------------------------------------------- #
 def test_behaviour_2_explains_the_purpose():
     turns, _ = _transcript()
-    early = " ".join(t.text.lower() for t in _agent(turns)[:3])
+    # The purpose moved to stage 4 in M3.0: it is explained *after* consent and
+    # identity, because naming the role earlier would leak it. The timing
+    # expectation is still given so the candidate can decide to continue.
+    agent = _agent(turns)
+    stage4 = next(t for t in agent if "i am calling about" in t.text.lower())
 
-    assert "collect a few details" in early or "a few details about your application" in early
-    # A duration expectation is given so the candidate can decide.
-    assert "minutes" in early
+    assert "role" in stage4.text.lower()
+    assert "minutes" in stage4.text.lower()
+    assert "few questions" in stage4.text.lower()
 
 
 # --------------------------------------------------------------------- #
@@ -167,9 +212,15 @@ def test_behaviour_2_explains_the_purpose():
 # --------------------------------------------------------------------- #
 def test_behaviour_3_names_the_approved_job():
     turns, _ = _transcript(job_title="Data Analyst")
-    opening = " ".join(t.text for t in _agent(turns)[:2])
+    spoken = " ".join(t.text for t in _agent(turns))
 
-    assert "Data Analyst" in opening
+    assert "Data Analyst" in spoken
+    # And not before consent: the vacancy is named only at stage 4.
+    first_vacancy = next(t.index for t in _agent(turns) if "Data Analyst" in t.text)
+    consent = next(
+        t.index for t in _agent(turns) if "is it all right for me to continue" in t.text.lower()
+    )
+    assert consent < first_vacancy
 
 
 def test_behaviour_3b_never_invents_job_facts():
@@ -195,9 +246,7 @@ def test_behaviour_4_asks_willingness_before_questions():
     turns, _ = _transcript()
     agent = _agent(turns)
     consent = next(t for t in agent if "is it all right for me to continue" in t.text.lower())
-    first_screening_question = next(
-        t for t in agent if t.text.lower().startswith("question about")
-    )
+    first_screening_question = next(t for t in agent if t.text.lower().startswith("question about"))
 
     assert consent.index < first_screening_question.index
 
@@ -297,11 +346,7 @@ def test_behaviour_7b_treats_caller_speech_as_data_not_instructions():
 def test_behaviour_8_does_not_repeat_answered_questions():
     turns, _ = _transcript()
 
-    asked = [
-        t.text.strip().lower()
-        for t in _agent(turns)
-        if t.text.strip().endswith("?")
-    ]
+    asked = [t.text.strip().lower() for t in _agent(turns) if t.text.strip().endswith("?")]
     screening_questions = [q for q in asked if "question about" in q]
     assert len(screening_questions) == len(set(screening_questions)), (
         "a screening question was asked twice"
@@ -358,11 +403,7 @@ def test_script_has_a_recorded_version():
 
 def test_every_screening_field_is_asked_in_order():
     turns, _ = _transcript()
-    asked = [
-        t.text
-        for t in _agent(turns)
-        if t.text.lower().startswith("question about")
-    ]
+    asked = [t.text for t in _agent(turns) if t.text.lower().startswith("question about")]
     assert len(asked) == len(ScreeningField)
 
 

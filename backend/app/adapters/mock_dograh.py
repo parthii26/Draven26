@@ -56,14 +56,15 @@ from app.adapters.base import (
 )
 from app.adapters.conversation import (
     CLOSING,
-    CONSENT_CHECK,
     FIELD_ORDER,
-    WITHDRAWAL_ACKNOWLEDGEMENT,
+    STAGE2_DECLINED,
+    STAGE3_WRONG_PERSON,
     ScreeningField,
     disclosure_text,
-    greeting_text,
-    opening_text,
-    purpose_text,
+    stage1_text,
+    stage2_consent_text,
+    stage3_text,
+    stage4_text,
 )
 from app.adapters.dograh_boundary import DOGRAH_PROVIDER
 from app.config import settings
@@ -183,11 +184,54 @@ def _pick(options: Sequence[str], seed: int) -> str:
     return options[seed % len(options)]
 
 
+def _spoken_name(candidate_first_name: str) -> str:
+    """The first name a simulated candidate would say back about themselves.
+
+    Only the first token, so "Priya Menon" is confirmed as "Priya" — how someone
+    answers the phone. An empty name falls back to "yes", which keeps the reply a
+    natural sentence instead of an awkward blank.
+    """
+    tokens = (candidate_first_name or "").split()
+    return tokens[0] if tokens else "yes"
+
+
 def _synthetic_answer(field_key: str, seed: int) -> str:
     templates = _ANSWER_TEMPLATES.get(field_key)
     if templates:
         return _pick(templates, seed)
     return _pick(_GENERIC_ANSWERS, seed)
+
+
+#: Candidate replies at stage 1 (is this a convenient time).
+_STAGE1_REPLIES: tuple[str, ...] = (
+    "Yes, this is a reasonable time.",
+    "Yes, go ahead.",
+    "I have a couple of minutes, yes.",
+)
+
+#: Replies that grant AI-processing permission at stage 2.
+_CONSENT_GRANTS: tuple[str, ...] = (
+    "Yes, that is fine, please continue.",
+    "Yes, go ahead.",
+    "That is all right with me.",
+)
+
+#: Replies that refuse AI-processing permission at stage 2. Deliberately varied
+#: so the refusal path is not a single hardcoded sentence.
+_CONSENT_REFUSALS: tuple[str, ...] = (
+    "Actually no, I would rather not do this with an AI. Please stop.",
+    "I am not comfortable with an AI processing my answers. Please end the call.",
+    "No, I do not consent to that. Goodbye.",
+)
+
+#: Replies that confirm identity at stage 3. Every variant echoes the candidate's
+#: own first name, so the transcript proves which name was spoken: a reply that
+#: answered "Priya?" with "Ravi speaking" is the wrong-name bug this catches.
+_STAGE3_CONFIRMATIONS: tuple[str, ...] = (
+    "Yes, {name} speaking.",
+    "Yes, this is {name}.",
+    "{name} here, go ahead.",
+)
 
 
 #: Replies that contain no extractable answer. Used to simulate a candidate
@@ -842,39 +886,32 @@ class MockDograhAdapter(CallEngineAdapter):
         # --- 1. Connect -------------------------------------------------
         add_turn("system", "Simulated call connected. No real telephone line is in use.")
 
-        # --- 2. Opening: greeting, then AI disclosure + convenience ------
+        # --- 2. Stage 1: introduction and AI disclosure ------------------
         #
-        # Two agent turns rather than one, so neither carries two question marks
-        # (see GREETING_TEMPLATE in conversation.py). Read together they say
-        # exactly what the mandated script says, and the candidate has been told
-        # they are speaking to an AI *before* answering the convenience question.
-        add_turn("ai_agent", greeting_text(request.candidate_first_name))
+        # No candidate name and no vacancy. Whoever picked up the phone learns
+        # that this is an AI call and nothing else.
+        add_turn("ai_agent", stage1_text())
         cursor += rng.randint(4, 8)
-        # The candidate confirms their own name — never a hardcoded one. A
-        # transcript that answers a Priya with "this is Ravi speaking" is a
-        # visible wrong-name bug in every demo.
-        _name = (request.candidate_first_name or "").strip()
-        add_turn(
-            "candidate",
-            f"Yes, this is {_name} speaking." if _name else "Yes, speaking.",
-        )
-        cursor += rng.randint(4, 8)
-        add_turn("ai_agent", opening_text(request.job_title))
 
-        # --- 3. Consent check ------------------------------------------
-        # A deterministic minority of simulated candidates decline, so the
-        # withdrawal path is exercised by the seeded demo data as well as by
-        # explicit tests.
+        # --- 3. Stage 2: explicit AI-processing permission ---------------
+        #
+        # A deterministic minority decline here, so the refusal path is
+        # exercised by seeded demo data as well as by explicit tests.
         declines = base_seed % 23 == 0
+        add_turn("candidate", _STAGE1_REPLIES[base_seed % len(_STAGE1_REPLIES)])
+        cursor += rng.randint(6, 12)
+        add_turn("ai_agent", stage2_consent_text())
+        cursor += rng.randint(6, 12)
 
         if declines:
+            add_turn("candidate", _CONSENT_REFUSALS[base_seed % len(_CONSENT_REFUSALS)])
+            add_turn("ai_agent", STAGE2_DECLINED)
             add_turn(
-                "candidate",
-                "Before you continue — I would rather not do this with an AI. Please stop.",
+                "system",
+                "Call ended: AI-processing permission was declined before any "
+                "screening question was asked. No answers were collected.",
             )
-            add_turn("ai_agent", WITHDRAWAL_ACKNOWLEDGEMENT)
-            add_turn("system", "Call ended after the candidate withdrew AI-processing permission.")
-            cursor += rng.randint(20, 40)
+            cursor += rng.randint(15, 30)
             return _SimulatedRun(
                 external_call_id=external_call_id,
                 draven_call_id=request.draven_call_id,
@@ -886,29 +923,67 @@ class MockDograhAdapter(CallEngineAdapter):
                 ai_disclosure_status=AiDisclosureStatus.DECLINED,
                 ai_permission_withdrawn=True,
                 provider_disposition="ai_processing_withdrawn",
-                failure_reason="Candidate withdrew AI-processing permission during the call.",
+                failure_reason=(
+                    "Candidate declined AI-processing permission at the consent "
+                    "stage. No screening information was disclosed."
+                ),
             )
 
-        # --- 4. Purpose, then the explicit AI-processing consent request ---
-        add_turn("candidate", "Yes, this is a good time — please go ahead.")
+        add_turn("candidate", _CONSENT_GRANTS[base_seed % len(_CONSENT_GRANTS)])
         cursor += rng.randint(6, 12)
 
-        add_turn("ai_agent", purpose_text(request.job_title))
-        cursor += rng.randint(4, 10)
-
-        # Recording is never requested in M2, and asking would be wrong twice
-        # over: recording is disabled end to end (``settings.recording_enabled``
-        # is False), so a granted permission could never be honoured, and asking
-        # a candidate to consent to something that will not happen is a consent
-        # defect rather than a courtesy.
+        # --- 4. Stage 3: identity confirmation, only after consent -------
         #
-        # So neither RECORDING_CONSENT_QUESTION nor RECORDING_EXPLANATION is
-        # spoken here. They exist for the milestone that enables recording, and
-        # the test suite asserts they never reach a candidate while it is off.
-        add_turn("ai_agent", CONSENT_CHECK)
+        # Only now, with permission granted, is a name used. A wrong number must
+        # never learn what the call was about, so this stage can end the call
+        # before the vacancy is mentioned.
+        add_turn("ai_agent", stage3_text(request.candidate_first_name))
+        cursor += rng.randint(4, 8)
+
+        wrong_person = base_seed % 29 == 0
+        if wrong_person:
+            add_turn("candidate", "No, there is nobody here by that name. Who is this?")
+            add_turn("ai_agent", STAGE3_WRONG_PERSON)
+            add_turn(
+                "system",
+                "Call ended: the person reached was not the candidate. No vacancy "
+                "or screening information was disclosed.",
+            )
+            cursor += rng.randint(10, 20)
+            return _SimulatedRun(
+                external_call_id=external_call_id,
+                draven_call_id=request.draven_call_id,
+                status=CallStatus.COMPLETED,
+                outcome=CallOutcome.WRONG_PERSON,
+                duration_seconds=max(1, int(round(cursor))),
+                turns=turns,
+                answers=[],
+                ai_disclosure_status=AiDisclosureStatus.DISCLOSED,
+                ai_permission_withdrawn=False,
+                provider_disposition="wrong_person",
+                failure_reason=(
+                    "The person reached was not the candidate. The call ended after "
+                    "identity confirmation and before any vacancy detail."
+                ),
+            )
+
+        add_turn(
+            "candidate",
+            _STAGE3_CONFIRMATIONS[base_seed % len(_STAGE3_CONFIRMATIONS)].format(
+                name=_spoken_name(request.candidate_first_name)
+            ),
+        )
+        cursor += rng.randint(4, 8)
+
+        # --- 5. Stage 4: vacancy explanation, then screening ------------
+        #
+        # First mention of the role. Recording is never requested: it is disabled
+        # end to end, so asking would invite consent to something that can never
+        # happen, and the agent never implies a call is being recorded.
+        add_turn("ai_agent", stage4_text(request.job_title))
         cursor += rng.randint(4, 10)
-        add_turn("candidate", "Yes, I understand, and that is fine. Please go ahead.")
-        cursor += rng.randint(20, 40)
+        add_turn("candidate", "Yes, happy to start. Please go ahead.")
+        cursor += rng.randint(15, 30)
 
         declined = False
         asked_callback = False

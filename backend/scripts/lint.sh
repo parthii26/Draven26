@@ -45,6 +45,13 @@ M2_8B_FILES=(
     tests/test_m2_8b_regression.py
     tests/test_m2_8b_sarvam_streaming.py
     tests/test_m2_9_screening_journey.py
+    # M3.0 — provider readiness, credential encryption, consent integrity.
+    app/security/credentials.py
+    app/adapters/provider_contracts.py
+    tests/test_m3_0_provider_contracts.py
+    tests/test_m3_0_credential_at_rest.py
+    tests/test_m3_0_failure_fallback.py
+    tests/test_m3_0_consent_integrity.py
 )
 
 ONLY="${1:-}"

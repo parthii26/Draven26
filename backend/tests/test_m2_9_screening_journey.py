@@ -235,20 +235,43 @@ class TestDisclosureAndConsent:
 
         turns = _transcript(client, call["id"])
         agent = [t for t in turns if t["speaker"] == "ai_agent"]
-        opening = " ".join(t["text"].lower() for t in agent[:2])
 
-        assert "am i speaking with" in opening
-        assert "ai recruitment assistant" in opening
-        assert "not a person" in opening
+        # M3.0 stage 1 is the first thing said: AI disclosure, no vacancy, no
+        # candidate name. Asserting on the single first turn is stronger than a
+        # union over the opening, because it pins the *ordering* the mandate
+        # requires rather than merely requiring the words to appear early.
+        first = agent[0]["text"].lower()
+        assert "ai recruitment assistant" in first
+        assert "not a person" in first
+        assert "backend engineer" not in first
+        assert "ravi" not in first
+
+        # Consent is requested at stage 2; the name is only used at stage 3,
+        # after permission. Ordering is asserted from the transcript itself.
+        consent = agent[1]["text"].lower()
+        assert "is it all right for me to continue" in consent
+
+        identity_index = next(
+            i for i, t in enumerate(agent) if "am i speaking with" in t["text"].lower()
+        )
+        assert identity_index == 2, "identity confirmation must be the third agent turn"
+        assert "ravi" in agent[identity_index]["text"].lower()
+
+        # The vacancy may not be mentioned before stage 4.
+        for turn in agent[:3]:
+            assert "backend engineer" not in turn["text"].lower()
 
     def test_the_candidate_confirms_their_own_name_not_a_hardcoded_one(
         self, client, make_candidate, make_job, make_application, worker
     ):
         """A transcript must never answer one candidate with another's name.
 
-        The opening asks "am I speaking with Priya?". A reply of "this is Ravi
-        speaking" is a wrong-name bug that is glaring in a demo and easy to
-        reintroduce with a hardcoded response.
+        Stage 3 asks "am I speaking with Priya?" and the simulated candidate
+        confirms with their own name. A reply of "this is Ravi speaking" is a
+        wrong-name bug that is glaring in a demo and easy to reintroduce with a
+        hardcoded response — which is exactly what happened when the four-stage
+        opening replaced the old script and stage 3 fell back to a bare
+        "Yes, speaking.", silently dropping the name check.
         """
         candidate = make_candidate(
             name="Priya Menon", phone="+919000001025", email="priya@example.invalid"

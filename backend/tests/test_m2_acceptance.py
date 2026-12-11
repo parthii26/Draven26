@@ -645,13 +645,14 @@ def test_11_transcript_is_stored_in_conversation_order(
     timestamps = [turn["at_seconds"] for turn in entries]
     assert timestamps == sorted(timestamps), "timestamps must increase"
 
-    # The disclosure arrives in the opening, before any screening question. The
-    # opening is two agent turns (greeting, then disclosure), so it is bounded to
-    # those two rather than asserted on the first alone.
+    # The disclosure arrives in the opening, before any screening question. Under
+    # M3.0 the opening is four stages and the disclosure is the whole of the
+    # first agent turn, so it is asserted on that turn alone; identity is not
+    # confirmed until stage 3, after permission has been granted.
     agent_turns = [t for t in entries if t["speaker"] == "ai_agent"]
-    opening = " ".join(t["text"].lower() for t in agent_turns[:2])
-    assert "am i speaking with" in opening
-    assert "not a person" in opening
+    first = agent_turns[0]["text"].lower()
+    assert "ai recruitment assistant" in first
+    assert "not a person" in first
 
 
 # --------------------------------------------------------------------- #

@@ -42,38 +42,93 @@ from typing import Optional, Sequence
 #: Bumped whenever the script changes, so a call records which version spoke.
 SCRIPT_VERSION = "m2.1"
 
-#: The AI disclosure. Must be the first agent utterance, verbatim, before any
-#: question is asked. Kept in one place so the prompt, the mock transcript and
-#: the compliance test cannot drift apart.
+#: ---------------------------------------------------------------------------
+#: The M3.0 four-stage opening.
+#: ---------------------------------------------------------------------------
+#: The order changed in M3.0 and the reason matters more than the wording.
 #:
-#: Like the opening below, this names the organisation generically rather than
-#: inventing a client name: the candidate is told who is calling ("the
-#: recruitment team") without Draven inventing a company it was never given.
-DISCLOSURE_TEMPLATE = (
-    "I'm Draven, an AI recruitment assistant calling on behalf of the "
-    "recruitment team about the {job_title} opportunity. This call is handled "
-    "by an AI system, not a person — nothing I say is a human speaking. You can "
-    "ask me to stop at any time, and you can ask to speak to a human."
+#: Until M2.9 the agent confirmed identity *first* ("am I speaking with Ravi?")
+#: and disclosed the AI second. That leaks two facts to whoever picked up the
+#: phone - a name and an employer - before anyone has consented to anything, and
+#: it delays the disclosure the candidate is entitled to hear immediately.
+#:
+#: The mandated M3.0 order is:
+#:
+#:   1  introduction and disclosure, with NO vacancy or candidate detail
+#:   2  explicit AI-processing permission, with a refusal path
+#:   3  identity confirmation, only after permission is granted
+#:   4  vacancy explanation, then screening
+#:
+#: Stage 1 names nobody and no vacancy. Stage 3 confirms identity only once the
+#: person has already agreed to talk to an AI, so a wrong number never learns
+#: what the call was about.
+
+#: Stage 1. Deliberately generic: "a recruitment opportunity", never the job
+#: title, never the candidate's name. Asking "am I speaking with Ravi?" before
+#: consent confirms a name to whoever answered.
+STAGE1_TEMPLATE = (
+    "Hello. This is Draven, an AI recruitment assistant calling regarding a "
+    "recruitment opportunity. This call is handled by an AI system, not a "
+    "person. Is this a convenient time to continue?"
 )
 
-#: The call greeting, spoken first.
-#:
-#: Note what this does NOT do: it does not contain the AI disclosure on its own.
-#: The mandated script puts the identification question and the disclosure in one
-#: breath, but one turn carrying two question marks ("with Ravi?" ... "time to
-#: speak?") is mechanically indistinguishable from the agent bundling two
-#: screening questions — the exact defect an existing test guards against.
-#:
-#: So the greeting is split into two agent turns that keep the same order and the
-#: same words. The second turn carries both the AI disclosure and the convenience
-#: question, so the candidate still learns they are speaking to an AI *before*
-#: answering anything. The stronger guarantee — that no screening question is
-#: ever asked before consent — is asserted separately and independently.
-GREETING_TEMPLATE = "Hello, am I speaking with {name}?"
+#: Stage 2. The explicit permission request. Separate from stage 1 so a refusal
+#: is unambiguous, and so the consent turn can be identified mechanically.
+STAGE2_CONSENT = (
+    "Before we go further: the rest of this conversation would be processed by "
+    "an AI assistant to record your answers. Is it all right for me to "
+    "continue? You can say no, or ask me to stop at any point, and I will end "
+    "the call."
+)
 
-#: The AI disclosure, delivered as the agent's second turn: it identifies Draven
-#: as an AI, names the vacancy, and asks whether now is convenient. One utterance,
-#: exactly one question.
+#: Spoken when the candidate declines at stage 2. No vacancy, no questions.
+STAGE2_DECLINED = (
+    "Thank you for telling me. I will not process anything further. I am ending "
+    "this call now - the recruitment team will be in touch about your "
+    "application by other means. Goodbye."
+)
+
+#: Stage 3. Asked only after permission is granted. This is the first point at
+#: which a name is used or confirmed.
+STAGE3_TEMPLATE = "Thank you. Am I speaking with {name}?"
+
+#: Spoken when the person who answered is not the candidate. Deliberately
+#: reveals nothing: not the vacancy, not the candidate's name, not the purpose.
+STAGE3_WRONG_PERSON = (
+    "Thank you for letting me know. I am sorry to have disturbed you - I will "
+    "not discuss this any further. Goodbye."
+)
+
+#: Stage 4. The vacancy is named here for the first time, once identity is
+#: confirmed.
+#: Stage 4. The vacancy is named here for the first time, once identity is
+#: confirmed.
+#:
+#: "note your answers down" rather than "record your answers": recording is
+#: disabled, and a candidate who hears "record" is entitled to assume audio is
+#: being captured. The word is avoided entirely rather than caveated.
+STAGE4_VACANCY_TEMPLATE = (
+    "Thank you. I am calling about the {job_title} role. It should take about "
+    "five minutes. I will ask a few questions and note your answers down as we "
+    "go. Are you happy to start?"
+)
+
+#: Retained for compatibility with the disclosure-contract checker and the
+#: health route, which report the disclosure text a call will use. It is the
+#: same disclosure as stage 1 - the identity-and-purpose clause that M2 used is
+#: deliberately gone, because stage 1 must not name a vacancy.
+DISCLOSURE_TEMPLATE = (
+    "This is Draven, an AI recruitment assistant. This call is handled by an AI "
+    "system, not a person - nothing I say is a human speaking. You can ask me "
+    "to stop at any time, and you can ask to speak to a human."
+)
+
+#: Kept as an alias so older callers and tests that speak of "the greeting"
+#: still resolve; stage 1 is the greeting now.
+GREETING_TEMPLATE = STAGE1_TEMPLATE
+
+#: Kept for the pre-M3.0 signature. No longer used to open a call: naming the
+#: vacancy before consent is exactly what stage 1 forbids.
 OPENING_TEMPLATE = (
     "I'm Draven, an AI recruitment assistant calling on behalf of the "
     "recruitment team, and this call is handled by an AI system, not a person. "
@@ -82,9 +137,6 @@ OPENING_TEMPLATE = (
     "time to speak?"
 )
 
-#: Appended when the candidate has granted recording permission. M2 has
-#: recording disabled end to end, so this sentence is never emitted in M2 — the
-#: constant exists so the future path is explicit rather than improvised.
 RECORDING_SENTENCE = " This call is being recorded."
 
 #: Asked when recording permission has been granted, so the recording is
@@ -271,37 +323,68 @@ def _role_phrase(job_title: str) -> str:
     return cleaned if cleaned else "advertised"
 
 
-def disclosure_text(job_title: str, *, recording_permitted: bool = False) -> str:
-    """Build the disclosure sentence.
+def disclosure_text(job_title: str = "", *, recording_permitted: bool = False) -> str:
+    """The disclosure sentence a call will use.
+
+    ``job_title`` is accepted and ignored: stage 1 must not name the vacancy, so
+    the disclosure is deliberately vacancy-free. The parameter stays so existing
+    callers (the health route, the disclosure-contract checker) keep working
+    without pretending the job title matters here.
 
     The recording sentence is appended **only** when recording was actually
-    permitted. In M2 ``recording_permitted`` is always False, because recording
-    is disabled end to end, so this can never promise a recording that does not
-    happen or omit one that does.
+    permitted. Recording is disabled end to end, so ``recording_permitted`` is
+    always False at every call site and this can never promise a recording.
     """
-    text = DISCLOSURE_TEMPLATE.format(job_title=_role_phrase(job_title))
+    del job_title  # stage 1 must reveal no vacancy detail
+    text = DISCLOSURE_TEMPLATE
     if recording_permitted:
         text += RECORDING_SENTENCE
     return " ".join(text.split())
 
 
-def greeting_text(candidate_first_name: str) -> str:
-    """Turn one: confirm who is on the line. No AI disclosure, no question about
-    the call — the disclosure follows immediately, before anything is asked."""
-    # "there" rather than a blank: the script must never emit "speaking with ?".
+def stage1_text() -> str:
+    """Stage 1: introduction and AI disclosure. No name, no vacancy."""
+    return _clean(STAGE1_TEMPLATE)
+
+
+def stage2_consent_text() -> str:
+    """Stage 2: the explicit AI-processing permission request."""
+    return _clean(STAGE2_CONSENT)
+
+
+def stage3_text(candidate_first_name: str) -> str:
+    """Stage 3: identity confirmation, asked only after consent.
+
+    "there" rather than a blank, so the script can never emit "speaking with ?".
+    """
     name = (candidate_first_name or "").strip() or "there"
-    return " ".join(GREETING_TEMPLATE.format(name=name).split())
+    return _clean(STAGE3_TEMPLATE.format(name=name))
+
+
+def stage4_text(job_title: str) -> str:
+    """Stage 4: name the vacancy and ask to begin. First mention of the role."""
+    return _clean(STAGE4_VACANCY_TEMPLATE.format(job_title=_role_phrase(job_title)))
+
+
+def _clean(text: str) -> str:
+    return " ".join(text.split())
+
+
+def greeting_text(candidate_first_name: str) -> str:
+    """Pre-M3.0 greeting. Retained for callers that still ask for it.
+
+    The mock no longer opens with this: naming the candidate before consent is
+    what M3.0 stage 1 forbids.
+    """
+    return stage3_text(candidate_first_name)
 
 
 def opening_text(job_title: str) -> str:
-    """Turn two: the AI disclosure plus the convenience question.
+    """Pre-M3.0 opening. Retained for compatibility only.
 
-    Returns the second half of the mandated opening. They are separate turns only
-    so that neither carries two question marks; read together they say exactly
-    what the mandate asks for.
+    The mock opens with :func:`stage1_text` instead, which reveals no vacancy.
     """
-    text = OPENING_TEMPLATE.format(job_title=_role_phrase(job_title))
-    return " ".join(text.split())
+    return _clean(OPENING_TEMPLATE.format(job_title=_role_phrase(job_title)))
 
 
 def purpose_text(job_title: str) -> str:
