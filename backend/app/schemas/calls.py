@@ -233,12 +233,59 @@ class CallDisclosureOut(BaseModel):
     captured_at: Optional[str] = None
 
 
+class ConsentEventOut(BaseModel):
+    """One durable consent fact, read-only (M3.0.2).
+
+    ``may_authorise_real_calling`` is always False in this build, and is present so
+    a consumer can read the answer rather than infer it from
+    ``event_type == "granted"``. A grant from a simulated source authorises
+    nothing.
+    """
+
+    event_id: str
+    event_type: str
+    consent_outcome: str
+    candidate_id: Optional[int] = None
+    capture_method: str
+    source: str
+    disclosure_version: str
+    script_version: str
+    occurred_at: Optional[str] = None
+    recorded_at: Optional[str] = None
+    is_simulated: bool = True
+    may_authorise_real_calling: bool = False
+    context: dict = Field(default_factory=dict)
+
+
+class ConsentTimeline(BaseModel):
+    """The consent picture as the durable event log reports it.
+
+    ``missing`` means no event was ever stored — which is *not* the same as
+    "consent was not needed". A call with no events has no evidence of consent and
+    must be treated as having none.
+    """
+
+    event_count: int = 0
+    missing: bool = True
+    granted: bool = False
+    terminal_decision: Optional[str] = None
+    may_begin_screening: bool = False
+    may_authorise_real_calling: bool = False
+    source: Optional[str] = None
+    events: List[ConsentEventOut] = Field(default_factory=list)
+
+
 class CallDetail(CallOut):
     transcript_turns: List[TranscriptTurn] = Field(default_factory=list)
     answers: List[ScreeningAnswerOut] = Field(default_factory=list)
     can_start_another_call: bool = False
     #: Read-only. There is no endpoint that accepts one of these back.
     disclosure: Optional[CallDisclosureOut] = None
+    #: The durable consent event log, read-only (M3.0.2). There is no route that
+    #: writes to it: events are recorded by the workflow, never submitted by a
+    #: client. ``None`` when the request did not ask for it, so the default call
+    #: detail stays the same size.
+    consent: Optional[ConsentTimeline] = None
 
 
 class CallStartResponse(BaseModel):

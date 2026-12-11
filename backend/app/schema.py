@@ -238,6 +238,110 @@ def _migration_004_down(engine: Engine) -> None:
         table.drop(bind=engine, checkfirst=True)
 
 
+#: SQLite has no row-level privileges, so these triggers are the closest available
+#: equivalent to revoking UPDATE and DELETE on an audit table. They are defined here
+#: rather than inline so the migration, the down-migration and the test fixture's
+#: truncation all use exactly one copy.
+APPEND_ONLY_TRIGGERS: tuple[tuple[str, str], ...] = (
+    (
+        "consent_events_no_update",
+        """
+        CREATE TRIGGER IF NOT EXISTS consent_events_no_update
+        BEFORE UPDATE ON consent_events
+        BEGIN
+            SELECT RAISE(ABORT, 'consent_events is append-only');
+        END
+        """,
+    ),
+    (
+        "consent_events_no_delete",
+        """
+        CREATE TRIGGER IF NOT EXISTS consent_events_no_delete
+        BEFORE DELETE ON consent_events
+        BEGIN
+            SELECT RAISE(ABORT, 'consent_events is append-only');
+        END
+        """,
+    ),
+)
+
+
+def install_append_only_triggers(connection) -> None:
+    """Create the append-only guards if they are not already present."""
+    for _, ddl in APPEND_ONLY_TRIGGERS:
+        connection.exec_driver_sql(ddl)
+
+
+def drop_append_only_triggers(connection) -> None:
+    """Remove the append-only guards.
+
+    Only two callers may do this: the down-migration, and a test fixture that is
+    truncating the whole database between tests. Nothing in ``app.services`` calls
+    it, and a test asserts that.
+    """
+    for name, _ in APPEND_ONLY_TRIGGERS:
+        connection.exec_driver_sql(f"DROP TRIGGER IF EXISTS {name}")
+
+
+def purge_consent_events(connection) -> None:
+    """Delete every consent event, bypassing the append-only guard.
+
+    Exists so that callers who must destroy the whole dataset — the down-migration
+    and the test fixture's truncation — do so in one place instead of each
+    re-deriving how to get past the triggers. Never called by application code.
+    """
+    drop_append_only_triggers(connection)
+    connection.exec_driver_sql("DELETE FROM consent_events")
+    install_append_only_triggers(connection)
+
+
+def _migration_005_consent_events(engine: Engine) -> None:
+    """Add ``consent_events``, the durable append-only consent log (M3.0.2).
+
+    Additive and idempotent in the established way: ``create_all`` creates the
+    table on both a fresh and an existing database.
+
+    No back-fill from ``call_disclosures``. Those rows were derived from finished
+    transcripts and carry no per-event timestamps, so synthesising events from
+    them would invent a moment at which consent was captured — the one fact the
+    log exists to establish. Existing calls therefore have a disclosure record and
+    no event log, which is exactly true of them.
+
+    Two partial-uniqueness guarantees are expressed as triggers as well as in the
+    ORM, because a second row for the same idempotency key must be impossible even
+    if a future caller bypasses the service. The triggers also block ``UPDATE`` and
+    ``DELETE``: SQLite has no row-level privileges, so this is the closest
+    equivalent to revoking write access on an audit table.
+    """
+    from app.db import Base
+
+    Base.metadata.create_all(bind=engine)
+
+    if engine.dialect.name != "sqlite":  # pragma: no cover - SQLite is the target
+        return
+
+    with engine.begin() as connection:
+        install_append_only_triggers(connection)
+
+
+def _migration_005_down(engine: Engine) -> None:
+    """Drop the consent log and its triggers.
+
+    Honest about what it discards: this is the only durable record that a consent
+    event occurred. Dropping it is a destructive operation on evidence, and is
+    offered for a test database only.
+    """
+    from app.db import Base
+
+    if engine.dialect.name == "sqlite":
+        with engine.begin() as connection:
+            drop_append_only_triggers(connection)
+
+    table = Base.metadata.tables.get("consent_events")
+    if table is not None:
+        table.drop(bind=engine, checkfirst=True)
+
+
 MIGRATIONS: List[Migration] = [
     Migration(1, "initial_schema", _migration_001_initial),
     Migration(2, "async_calls", _migration_002_async_calls, _migration_002_down),
@@ -252,6 +356,12 @@ MIGRATIONS: List[Migration] = [
         "disclosure_contract",
         _migration_004_disclosure_contract,
         _migration_004_down,
+    ),
+    Migration(
+        5,
+        "consent_events",
+        _migration_005_consent_events,
+        _migration_005_down,
     ),
 ]
 

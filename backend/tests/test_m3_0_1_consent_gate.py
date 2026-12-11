@@ -353,9 +353,16 @@ class TestSignatureIsNotAuthority:
         offenders = []
         for path in app_dir.rglob("*.py"):
             text = path.read_text()
-            if "EXTERNALLY_VERIFIED" in text and "may_release_call" not in text:
+            # M3.0.2 added a *separate* ``ConsentEventSource.EXTERNALLY_VERIFIED``
+            # for the durable event log, which is a different concept with the same
+            # member name. Matching the bare string would flag it for no reason, so
+            # the scan looks for the gate's qualified name. Narrowed, not loosened:
+            # constructing ``GateAssurance.EXTERNALLY_VERIFIED`` anywhere is still a
+            # failure.
+            if "GateAssurance.EXTERNALLY_VERIFIED" in text:
                 offenders.append(str(path.relative_to(app_dir)))
-        # ``consent_gate`` defines the enum member; nothing else may assign it.
+        # Only ``consent_gate`` itself may name the member, and it defines rather
+        # than constructs it.
         assert all("consent_gate" in name for name in offenders), offenders
 
 

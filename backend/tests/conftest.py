@@ -79,6 +79,7 @@ def _clean_tables():
             Application,
             AuditEvent,
             Call,
+            CallDisclosure,
             CallEvent,
             CallJob,
             CallStateTransition,
@@ -89,6 +90,15 @@ def _clean_tables():
             TranscriptEntry,
         )
 
+        # M3.0.2: consent events are append-only, enforced by SQLite triggers, so
+        # a cascade from ``Call`` would abort and the ORM listener would refuse the
+        # delete. Truncation goes through the one sanctioned bypass rather than
+        # re-deriving it here. The guard exists to stop the *application* rewriting
+        # history; a fixture resetting a test database is not that.
+        from app.schema import purge_consent_events
+
+        purge_consent_events(session.connection())
+
         # Delete children before parents. The M2 tables must come before Call:
         # they carry foreign keys into it, and SQLite enforces them.
         for model in (
@@ -97,6 +107,7 @@ def _clean_tables():
             TranscriptEntry,
             CallJob,
             ScreeningAnswer,
+            CallDisclosure,
             Call,
             Application,
             ScreeningQuestion,

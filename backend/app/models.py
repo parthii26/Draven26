@@ -35,6 +35,7 @@ from sqlalchemy import (
     String,
     Text,
     UniqueConstraint,
+    event as sa_event,
 )
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
@@ -46,6 +47,8 @@ from app.domain_enums import (
     CallStatus,
     CandidateSource,
     ConsentCaptureMethod,
+    ConsentEventSource,
+    ConsentEventType,
     EmploymentType,
     EventProcessingState,
     ExtractionState,
@@ -494,6 +497,15 @@ class Call(TimestampMixin, Base):
         back_populates="call",
         cascade="all, delete-orphan",
         uselist=False,
+    )
+
+    #: Append-only consent events (M3.0.2). Ordered by insertion so an audit reads
+    #: the conversation in the order it happened, which is what makes the
+    #: pre-consent ordering invariant checkable from the event log alone.
+    consent_events: Mapped[List["ConsentEvent"]] = relationship(
+        back_populates="call",
+        cascade="all, delete-orphan",
+        order_by="ConsentEvent.id",
     )
 
     __table_args__ = (
@@ -1068,3 +1080,271 @@ class CallDisclosure(Base):
             f"<CallDisclosure call={self.call_id} outcome={self.consent_outcome!r} "
             f"version={self.disclosure_version!r}>"
         )
+
+
+# ===================================================================== #
+# Consent events (M3.0.2)
+# ===================================================================== #
+class ConsentEvent(Base):
+    """One consent fact, written when it happens and never rewritten.
+
+    Why a log rather than a column
+    ------------------------------
+    ``call_disclosures`` holds the *summary* decision for a call. It is derived at
+    reconciliation, from a finished transcript, so it suffers one fatal limitation:
+    if the process dies between the consent and the screening, there is nothing to
+    read — the transcript is partial and the record was never written. A live call
+    would then have no evidence that consent was ever obtained, which is the worst
+    possible failure for this system.
+
+    This table is written *at the moment of the event*, inside the transaction that
+    admits the next workflow stage. If the process dies immediately afterwards, the
+    row is already committed and the next stage never began. That is the property
+    the crash-recovery tests assert.
+
+    Append-only, enforced rather than merely documented
+    ---------------------------------------------------
+    ``UPDATE`` and ``DELETE`` are refused in Python by SQLAlchemy event listeners
+    and, on SQLite, by triggers. A withdrawal historically recorded as
+    ``WITHDRAWN`` cannot be rewritten to ``GRANTED`` — the correction is a new
+    event. On a real database the same rule would be a revoke on the application's
+    role; the triggers here are the SQLite-appropriate equivalent.
+
+    Append-only versus the withdrawal erasure
+    -----------------------------------------
+    The withdrawal policy deletes transcript and answer artifacts. Consent events
+    are deliberately *not* deleted: the fact that the candidate withdrew is the
+    justification for the erasure, so destroying the justification would make the
+    erasure unauditable. Only content is erased, never the consent record. This is
+    called out because "withdrawal means delete everything" is the intuitive
+    reading, and it is wrong here.
+
+    What cannot happen
+    ------------------
+    No row in this table can authorise a real call. Every event carries a
+    ``source``, and only ``EXTERNALLY_VERIFIED`` may ever authorise one — a value
+    no code path in this build produces. ``assurance`` is likewise stored per row
+    so a simulated grant cannot be re-read as a verified one.
+    """
+
+    __tablename__ = "consent_events"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+
+    #: The writer's identifier for this event. ``UNIQUE`` makes the write
+    #: idempotent: a retried delivery collides on the constraint instead of
+    #: appending a second identical fact.
+    event_id: Mapped[str] = mapped_column(String(80), nullable=False, unique=True, index=True)
+
+    #: A second, independent idempotency guard, so a caller that regenerates its
+    #: ``event_id`` on retry still cannot double-write.
+    idempotency_key: Mapped[str] = mapped_column(
+        String(120), nullable=False, unique=True, index=True
+    )
+
+    call_id: Mapped[int] = mapped_column(
+        ForeignKey("calls.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    #: Denormalised so a mismatch between the call's candidate and the event's
+    #: candidate is detectable without a join, which is what the mismatch tests
+    #: exercise.
+    candidate_id: Mapped[Optional[int]] = mapped_column(
+        ForeignKey("candidates.id", ondelete="CASCADE"), nullable=True, index=True
+    )
+
+    event_type: Mapped[str] = mapped_column(String(32), nullable=False, index=True)
+    consent_outcome: Mapped[str] = mapped_column(
+        String(20), nullable=False, default=ProcessingConsentOutcome.NOT_ASKED.value
+    )
+
+    #: How the decision was captured. Only ``test_double`` in this build.
+    capture_method: Mapped[str] = mapped_column(
+        String(20), nullable=False, default=ConsentCaptureMethod.TEST_DOUBLE.value
+    )
+    #: Where the event came from, as an assurance classification. Only simulated
+    #: values appear in this build; see :class:`ConsentEventSource`.
+    source: Mapped[str] = mapped_column(
+        String(24), nullable=False, default=ConsentEventSource.SIMULATED.value
+    )
+
+    #: What the candidate heard, verbatim, for this specific event.
+    text: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    disclosure_version: Mapped[str] = mapped_column(
+        String(40), nullable=False, default=DISCLOSURE_VERSION
+    )
+    script_version: Mapped[str] = mapped_column(
+        String(40), nullable=False, default=DISCLOSURE_SCRIPT_VERSION
+    )
+
+    #: When the event happened at the provider. ``None`` when the writer has no
+    #: clock to offer — which is honest for the mock — and distinct from
+    #: ``recorded_at``, which is when Draven wrote it.
+    occurred_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+    recorded_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=utcnow
+    )
+
+    #: Free-form audit context: turn index, provider, batch id, anything the reader
+    #: needs. Never candidate speech beyond the ``text`` field above, and never
+    #: key material or a credential.
+    context: Mapped[dict] = mapped_column(JSON, nullable=False, default=dict)
+
+    call: Mapped["Call"] = relationship(back_populates="consent_events")
+
+    #: Column ``default=`` applies at INSERT, so a freshly constructed object would
+    #: read as invalid until flushed. These are set on construction instead, so
+    #: ``problems()`` answers truthfully the moment the event exists — which matters
+    #: because the service validates before writing.
+    _CONSTRUCTION_DEFAULTS = {
+        "consent_outcome": ProcessingConsentOutcome.NOT_ASKED.value,
+        "capture_method": ConsentCaptureMethod.TEST_DOUBLE.value,
+        "source": ConsentEventSource.SIMULATED.value,
+        "text": "",
+        "disclosure_version": DISCLOSURE_VERSION,
+        "script_version": DISCLOSURE_SCRIPT_VERSION,
+    }
+
+    def __init__(self, **kwargs: Any) -> None:
+        for field_name, value in self._CONSTRUCTION_DEFAULTS.items():
+            kwargs.setdefault(field_name, value)
+        kwargs.setdefault("context", {})
+        super().__init__(**kwargs)
+
+    # ---- Invariants ------------------------------------------------ #
+    def problems(self) -> List[str]:
+        """Everything wrong with this event, as an empty-means-valid list.
+
+        Same method-not-CHECK-constraint reasoning as
+        :meth:`CallDisclosure.problems`: SQLite cannot add a constraint to an
+        existing table, and an upgraded database would then silently skip it.
+        """
+        problems: List[str] = []
+
+        try:
+            event_type = ConsentEventType(self.event_type)
+        except ValueError:
+            problems.append(f"unrecognised event type {self.event_type!r}")
+            event_type = None
+
+        try:
+            outcome = ProcessingConsentOutcome(self.consent_outcome)
+        except ValueError:
+            problems.append(f"unrecognised consent outcome {self.consent_outcome!r}")
+            outcome = None
+
+        try:
+            capture = ConsentCaptureMethod(self.capture_method)
+        except ValueError:
+            problems.append(f"unrecognised capture method {self.capture_method!r}")
+            capture = None
+
+        try:
+            source = ConsentEventSource(self.source)
+        except ValueError:
+            problems.append(f"unrecognised consent source {self.source!r}")
+            source = None
+
+        if not (self.event_id or "").strip():
+            problems.append("the event has no event_id, so it could not be de-duplicated")
+        if not (self.idempotency_key or "").strip():
+            problems.append("the event has no idempotency key")
+        if not (self.disclosure_version or "").strip():
+            problems.append("the event records no disclosure version")
+
+        # A decision event must name the decision it records.
+        if event_type is not None and outcome is not None:
+            expected = _EXPECTED_OUTCOME_FOR_EVENT.get(event_type)
+            if expected is not None and outcome is not expected:
+                problems.append(
+                    f"event {event_type.value} must record outcome "
+                    f"{expected.value}, not {outcome.value}"
+                )
+
+        # A grant with no matching capture method would be uninterpretable.
+        if (
+            event_type in {ConsentEventType.GRANTED, ConsentEventType.IDENTITY_CONFIRMED}
+            and capture is None
+        ):
+            problems.append("a decision event has no usable capture method")
+
+        # The rule the whole milestone rests on: simulated never authorises real.
+        if (
+            source is not None
+            and source.is_simulated
+            and event_type is ConsentEventType.GRANTED
+            and source.may_authorise_real_calling
+        ):  # pragma: no cover - structurally unreachable, asserted anyway
+            problems.append("a simulated event may not authorise real calling")
+
+        # Screening may not precede a grant. Checkable only within this row; the
+        # cross-row order is enforced by the service, which sees the whole log.
+        if (
+            event_type is ConsentEventType.SCREENING_STARTED
+            and outcome is ProcessingConsentOutcome.NOT_ASKED
+        ):
+            problems.append("screening started with no consent outcome recorded")
+
+        return problems
+
+    @property
+    def is_valid(self) -> bool:
+        return not self.problems()
+
+    @property
+    def may_authorise_real_calling(self) -> bool:
+        """Belt and braces: the model itself answers, not just the service.
+
+        False for every row this build can write. Present so a future caller cannot
+        infer authority from the mere presence of a ``GRANTED`` row.
+        """
+        try:
+            source = ConsentEventSource(self.source)
+        except ValueError:
+            return False
+        try:
+            event_type = ConsentEventType(self.event_type)
+        except ValueError:
+            return False
+        return source.may_authorise_real_calling and event_type.permits_processing
+
+    def __repr__(self) -> str:  # pragma: no cover - debugging aid
+        return (
+            f"<ConsentEvent {self.event_id} call={self.call_id} "
+            f"{self.event_type}/{self.consent_outcome} source={self.source}>"
+        )
+
+
+#: The outcome each decision event must carry. ``None`` means the event is not a
+#: decision and may carry any outcome (an identity confirmation, for instance,
+#: happens before the permission is asked).
+_EXPECTED_OUTCOME_FOR_EVENT = {
+    ConsentEventType.GRANTED: ProcessingConsentOutcome.GRANTED,
+    ConsentEventType.REFUSED: ProcessingConsentOutcome.DECLINED,
+    ConsentEventType.WITHDRAWN: ProcessingConsentOutcome.WITHDRAWN,
+    ConsentEventType.TIMED_OUT: ProcessingConsentOutcome.TIMED_OUT,
+    ConsentEventType.WRONG_PERSON: ProcessingConsentOutcome.WRONG_PERSON,
+}
+
+
+# --------------------------------------------------------------------- #
+# Append-only enforcement
+# --------------------------------------------------------------------- #
+#: Raised when something tries to rewrite consent history.
+class ConsentHistoryMutationError(RuntimeError):
+    """A stored consent event was about to be changed or removed.
+
+    Consent history is evidence. A withdrawal recorded as ``WITHDRAWN`` must not be
+    silently convertible to ``GRANTED``, so mutation is refused at the ORM layer
+    rather than guarded by convention. The correction for a wrong event is a new
+    event that supersedes it, which keeps both visible.
+    """
+
+
+def _refuse_consent_history_mutation(mapper, connection, target) -> None:
+    raise ConsentHistoryMutationError(
+        "consent events are append-only; a correction must be recorded as a new event"
+    )
+
+
+sa_event.listen(ConsentEvent, "before_update", _refuse_consent_history_mutation)
+sa_event.listen(ConsentEvent, "before_delete", _refuse_consent_history_mutation)

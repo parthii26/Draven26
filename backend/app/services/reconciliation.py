@@ -437,7 +437,8 @@ def reconcile_call(
         # A withdrawal is a terminal consent outcome, so it gets a record too.
         # The withdrawal path returns before the main apply, so without this the
         # one outcome that matters most for consent would be the only one with no
-        # disclosure record.
+        # disclosure record. M3.0.2 writes the durable events first.
+        _record_consent_events(db, call, snapshot)
         _persist_disclosure(db, call, snapshot)
         _apply_application_status(
             db, call, CallOutcome.AI_PROCESSING_WITHDRAWN, actor=actor
@@ -628,6 +629,12 @@ def reconcile_call(
     # reconciliation, which would retry forever against the same snapshot. The
     # absence of a record is itself the audit signal, and it is louder than a
     # malformed one.
+    #
+    # M3.0.2: the durable events are written first, so the disclosure record is
+    # checked *against* them rather than standing alone. The events are the primary
+    # source of consent truth; the transcript-derived record is the additional
+    # integrity check.
+    _record_consent_events(db, call, snapshot)
     _persist_disclosure(db, call, snapshot)
 
     _apply_application_status(db, call, outcome, actor=actor)
@@ -735,6 +742,128 @@ def _maybe_retrieve_transcript(
     return replace(snapshot, turns=list(outcome.turns)), outcome
 
 
+def _record_consent_events(db: Session, call, snapshot: EngineRunSnapshot) -> None:
+    """Write the durable consent events this call's transcript evidences.
+
+    M3.0.2 replaces the M3.0.1 assumption that a finished transcript is the sole
+    source of consent truth. Those events are the primary record; the transcript
+    check in :func:`_persist_disclosure` is now an *additional* integrity check on
+    them.
+
+    Failure is logged and audited, never raised, for the same reason the disclosure
+    write is: reconciliation has already happened, and raising would retry a
+    snapshot that can never succeed. A call with no events is reported as missing
+    consent by ``consent_events.summary_for``, which fails closed.
+
+    Everything written here is ``SIMULATED``, because ``capture_method`` is
+    ``TEST_DOUBLE``. There is no branch producing a real capture method, so no event
+    this function writes can authorise real calling.
+    """
+    from app.domain_enums import (
+        ConsentCaptureMethod,
+        ConsentEventSource,
+        ConsentEventType,
+        ProcessingConsentOutcome,
+    )
+    from app.services import consent_events, disclosures
+
+    derivation = disclosures.derive_from_snapshot(
+        snapshot,
+        candidate_first_name=_candidate_first_name(db, call),
+        job_title=_vacancy_title(db, call),
+    )
+
+    # One real bug lived here: the DISCLOSED event originally carried
+    # ``snapshot.ai_disclosure_status`` as its consent outcome, and "disclosed" is
+    # not a member of ``ProcessingConsentOutcome``, so every reconciliation failed
+    # with "not a valid ProcessingConsentOutcome". A disclosure is not a decision,
+    # so it carries the call's overall outcome rather than one of its own.
+    overall = derivation.outcome
+    plan: list[tuple[ConsentEventType, str, str]] = []
+    if derivation.disclosure_text:
+        plan.append((ConsentEventType.DISCLOSED, overall, derivation.disclosure_text))
+    if derivation.consent_text:
+        plan.append(
+            (ConsentEventType.PERMISSION_REQUESTED, overall, derivation.consent_text)
+        )
+
+    outcome_event = _event_for_outcome(overall)
+    if outcome_event is not None:
+        plan.append((outcome_event, overall, derivation.consent_text))
+    if derivation.identity_confirmed is True:
+        plan.append((ConsentEventType.IDENTITY_CONFIRMED, overall, ""))
+    elif derivation.identity_confirmed is False:
+        plan.append((ConsentEventType.WRONG_PERSON, "wrong_person", ""))
+    if derivation.vacancy_disclosed:
+        plan.append((ConsentEventType.VACANCY_DISCLOSED, overall, ""))
+    if derivation.screening_started:
+        plan.append((ConsentEventType.SCREENING_STARTED, overall, ""))
+
+    for event_type, outcome, text in plan:
+        try:
+            consent_events.record_event(
+                db,
+                call_id=call.id,
+                event_type=event_type,
+                consent_outcome=ProcessingConsentOutcome(outcome),
+                text=text,
+                capture_method=ConsentCaptureMethod.TEST_DOUBLE,
+                source=ConsentEventSource.SIMULATED,
+                context={
+                    "provider": call.call_provider or "mock",
+                    "written_by": "reconciliation",
+                },
+            )
+        except consent_events.ConsentEventError as exc:
+            audit.record_audit(
+                db,
+                entity_type="call",
+                entity_id=call.id,
+                action="call.consent_event_rejected",
+                change_summary={
+                    "reason": {"from": None, "to": "the event was not stored"},
+                    "detail": {"from": None, "to": str(exc)[:300]},
+                    "event_type": {"from": None, "to": event_type.value},
+                },
+                entity_label=f"call {call.id}",
+                actor="reconciliation",
+            )
+            db.flush()
+
+
+def _event_for_outcome(outcome: str):
+    """The event that records a terminal consent outcome, if it is one."""
+    from app.domain_enums import ConsentEventType, ProcessingConsentOutcome
+
+    try:
+        resolved = ProcessingConsentOutcome(outcome)
+    except ValueError:
+        return None
+    return {
+        ProcessingConsentOutcome.GRANTED: ConsentEventType.GRANTED,
+        ProcessingConsentOutcome.DECLINED: ConsentEventType.REFUSED,
+        ProcessingConsentOutcome.WITHDRAWN: ConsentEventType.WITHDRAWN,
+        ProcessingConsentOutcome.TIMED_OUT: ConsentEventType.TIMED_OUT,
+        ProcessingConsentOutcome.WRONG_PERSON: ConsentEventType.WRONG_PERSON,
+    }.get(resolved)
+
+
+def _candidate_first_name(db: Session, call) -> str:
+    from app.models import Candidate
+
+    candidate = db.get(Candidate, call.candidate_id) if call.candidate_id else None
+    if candidate is not None and (candidate.full_name or "").strip():
+        return candidate.full_name.split()[0]
+    return ""
+
+
+def _vacancy_title(db: Session, call) -> str:
+    from app.models import Job as Vacancy
+
+    vacancy = db.get(Vacancy, call.application.job_id) if call.application else None
+    return vacancy.title if vacancy is not None else ""
+
+
 def _persist_disclosure(db: Session, call, snapshot: EngineRunSnapshot) -> None:
     """Write the M3.0.1 disclosure record for a reconciled call.
 
@@ -780,6 +909,29 @@ def _persist_disclosure(db: Session, call, snapshot: EngineRunSnapshot) -> None:
         )
         db.flush()
         return
+
+    # M3.0.2: the record is an *additional* check on the durable events, not the
+    # sole source of truth. A disagreement between the two logs is audited rather
+    # than resolved by preferring one — silently trusting either would make the
+    # other decoration.
+    from app.services import consent_events as consent_event_service
+
+    disagreements = consent_event_service.check_agreement(
+        consent_event_service.events_for(db, call.id), record.consent_outcome
+    )
+    if disagreements:
+        audit.record_audit(
+            db,
+            entity_type="call",
+            entity_id=call.id,
+            action="call.consent_events_disagree",
+            change_summary={
+                "reason": {"from": None, "to": "event log and transcript disagree"},
+                "detail": {"from": None, "to": "; ".join(disagreements)[:300]},
+            },
+            entity_label=f"call {call.id}",
+            actor="reconciliation",
+        )
 
     audit.record_audit(
         db,

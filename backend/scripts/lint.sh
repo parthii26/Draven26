@@ -63,6 +63,12 @@ M2_8B_FILES=(
     tests/test_m3_0_1_consent_paths.py
     tests/test_m3_0_1_consent_gate.py
     tests/test_m3_0_1_readiness_gates.py
+    # M3.0.2 — durable consent events and the real Windows ACL test path.
+    app/services/consent_events.py
+    tests/test_m3_0_2_consent_events.py
+    tests/test_m3_0_2_reconciliation_events.py
+    tests/test_m3_0_2_windows_acl_real.py
+    scripts/verify_windows_acl.py
 )
 
 ONLY="${1:-}"

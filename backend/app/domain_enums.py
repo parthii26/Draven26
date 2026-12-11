@@ -814,3 +814,121 @@ _REFUSAL_OUTCOMES: frozenset[ProcessingConsentOutcome] = frozenset(
         ProcessingConsentOutcome.TIMED_OUT,
     }
 )
+
+
+# ===================================================================== #
+# Consent events (M3.0.2)
+# ===================================================================== #
+class ConsentEventType(StrEnum):
+    """What happened, as an append-only fact.
+
+    These are *events*, not states. ``GRANTED`` means "a grant was captured at
+    this moment", which is different from the disclosure record's
+    ``consent_outcome`` field: that field is the single summary decision for a
+    call, this is the thing that happened. Both exist because an audit needs the
+    summary and the lab needs the sequence.
+
+    Why each one exists
+    -------------------
+    The M3.0.1 record is derived at reconciliation from a finished transcript, so
+    it can only describe the *outcome* of a call. An event is written when it
+    happens, so it survives a crash between consent and screening — which is the
+    gap this milestone closes.
+    """
+
+    #: The AI identity disclosure was spoken. Recorded separately from the
+    #: permission request because they are different obligations with different
+    #: text, and an audit must be able to show the first preceded the second.
+    DISCLOSED = "disclosed"
+    #: The AI processing permission was requested, with the exact wording.
+    PERMISSION_REQUESTED = "permission_requested"
+    #: Processing permission granted.
+    GRANTED = "granted"
+    #: Processing permission refused. Terminal.
+    REFUSED = "refused"
+    #: A grant was withdrawn within the call. Terminal.
+    WITHDRAWN = "withdrawn"
+    #: The permission request timed out with no answer. Terminal.
+    TIMED_OUT = "timed_out"
+    #: The input could not be interpreted. Treated as *not* consent. Terminal.
+    INVALID_INPUT = "invalid_input"
+    #: Identity was confirmed as someone other than the candidate. Terminal.
+    WRONG_PERSON = "wrong_person"
+    #: Identity was confirmed as the candidate.
+    IDENTITY_CONFIRMED = "identity_confirmed"
+    #: The vacancy was named to a confirmed candidate.
+    VACANCY_DISCLOSED = "vacancy_disclosed"
+    #: Screening questions began. Only legal after a grant and a confirmed identity.
+    SCREENING_STARTED = "screening_started"
+
+    @property
+    def is_terminal_decision(self) -> bool:
+        """Whether this event ends the consent conversation.
+
+        A terminal decision means the workflow must not advance to the next stage
+        on this call. Used by the gate that decides whether screening may begin.
+        """
+        return self in _TERMINAL_CONSENT_EVENTS
+
+    @property
+    def permits_processing(self) -> bool:
+        """Whether this event on its own authorises processing to continue.
+
+        Only ``GRANTED``. Deliberately strict: ``IDENTITY_CONFIRMED`` proves who is
+        speaking, not that they agreed to be processed.
+        """
+        return self is ConsentEventType.GRANTED
+
+
+_TERMINAL_CONSENT_EVENTS = frozenset(
+    {
+        ConsentEventType.REFUSED,
+        ConsentEventType.WITHDRAWN,
+        ConsentEventType.TIMED_OUT,
+        ConsentEventType.INVALID_INPUT,
+        ConsentEventType.WRONG_PERSON,
+    }
+)
+
+
+class ConsentEventSource(StrEnum):
+    """Where a consent event came from, as an assurance classification.
+
+    This is the field that prevents a simulated event authorising a real call. It
+    is deliberately *not* the same vocabulary as ``GateAssurance`` in the external
+    gate boundary, which classifies a gate. This one classifies the writer, and
+    only two of the four values can ever appear in this build.
+    """
+
+    #: The in-process mock engine. Every event this build writes.
+    SIMULATED = "simulated"
+    #: A test wrote it directly. Still simulated, named separately so a fixture
+    #: cannot be mistaken for even a plausible mock run.
+    TEST_HARNESS = "test_harness"
+    #: A real engine reported it on a real call. No code path produces this today.
+    ENGINE_REPORTED = "engine_reported"
+    #: An external DTMF/IVR gate whose identity was independently verified. Requires
+    #: the gate that does not exist; unreachable in this build.
+    EXTERNALLY_VERIFIED = "externally_verified"
+
+    @property
+    def is_simulated(self) -> bool:
+        return self in {ConsentEventSource.SIMULATED, ConsentEventSource.TEST_HARNESS}
+
+    @property
+    def may_authorise_real_calling(self) -> bool:
+        """Only a verified external gate may.
+
+        ``ENGINE_REPORTED`` is excluded on purpose: a transcript is the engine's
+        account of a conversation, not a verified consent event, and treating it as
+        authority is the assumption the pre-consent blocker exists to prevent.
+        """
+        return self is ConsentEventSource.EXTERNALLY_VERIFIED
+
+
+_CONSENT_EVENT_SOURCE_LABELS = {
+    ConsentEventSource.SIMULATED: "Simulated by the mock engine",
+    ConsentEventSource.TEST_HARNESS: "Written by a test harness",
+    ConsentEventSource.ENGINE_REPORTED: "Reported by a hearing engine",
+    ConsentEventSource.EXTERNALLY_VERIFIED: "Externally verified gate",
+}

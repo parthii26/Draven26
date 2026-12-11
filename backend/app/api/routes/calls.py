@@ -152,6 +152,13 @@ def _detail(db: Session, call_id: int) -> dict:
     record = disclosure_service.disclosure_for(db, call_id)
     data["disclosure"] = disclosure_service.serialise_disclosure(record)
 
+    # The durable consent event log, read-only, derived from the events rather than
+    # from the transcript (M3.0.2). ``missing`` is reported honestly when no event
+    # exists, and no route accepts an event from a client.
+    from app.services import consent_events as consent_event_service
+
+    data["consent"] = consent_event_service.summary_for(db, call_id)
+
     return data
 
 
