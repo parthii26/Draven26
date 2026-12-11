@@ -1,0 +1,85 @@
+# Ruff configuration for the Draven backend.
+#
+# This file did not exist before M2.8b. Run with no config, ruff reported 800
+# findings, almost all of them style rules the project had never agreed to. That
+# number is not a finding about code quality; it is a finding about the absence
+# of a decision.
+#
+# The rules below ARE that decision. They are the families this project holds
+# itself to, and the gate must pass on them. The families that are *not*
+# selected are listed at the bottom with the reason, so the exclusion is on the
+# record rather than implied by silence.
+#
+# To see the backlog of unselected rules:
+#     ruff check --select UP045,RUF059,UP006,UP037,UP017,I001,UP035,RUF022 .
+
+target-version = "py312"
+line-length = 100
+
+[lint]
+# Pyflakes (F), pycodestyle errors (E4/E7/E9), bugbear (B), and a handful of
+# correctness rules (C4, SIM) — plus the import sorter (I).
+select = [
+    "F",    # pyflakes: undefined names, unused imports, redefinitions
+    "E4",   # import formatting
+    "E7",   # statement formatting
+    "E9",   # runtime errors (syntax, indentation)
+    "B",    # bugbear: mutable defaults, except-pass, f-string bugs
+    "BLE",  # blind except: `except Exception` with no re-raise
+
+    "C4",   # comprehensions
+    "SIM",  # simplifiable code that is usually a mistake
+    "I",    # import ordering
+    "RUF100", # unused noqa directives
+]
+
+# B008 is "function call in default argument". Every one of the 45 occurrences
+# is a FastAPI `Depends(...)` or `Query(...)` in a route signature, which is the
+# framework's required idiom — not a defect. Exempting it is correct; rewriting
+# the routes to satisfy it would be changing working code to please a linter.
+ignore = [
+    "B008",
+]
+
+[lint.per-file-ignores]
+# Tests legitimately use long lines for readable assertions, import fixtures for
+# their side effects, and re-import inside test bodies to keep a failure local.
+"tests/*.py" = [
+    "E501",  # line length
+    "SIM117",  # nested with-statements read better in tests
+    "B017",  # pytest.raises(Exception) is sometimes the right assertion
+    # `dict(a=1, b=2)` reads better than `{"a": 1, "b": 2}` for keyword-style
+    # fixture data, and in tests the readability is the point.
+    "C408",
+]
+
+[lint.isort]
+known-first-party = ["app"]
+combine-as-imports = true
+
+[format]
+# Formatting is checked over the files this milestone created (see
+# scripts/lint.sh). The rest of the tree is left alone: `ruff format --check`
+# reports 70 of 97 files would change, and reformatting 18 milestones of reviewed
+# code is a diff no reviewer can meaningfully inspect. That backlog is recorded
+# in the report rather than silently applied — this milestone is forbidden from
+# rewriting the existing application.
+quote-style = "double"
+indent-style = "space"
+
+# --------------------------------------------------------------------------- #
+# Deliberately NOT selected, with reasons (the backlog, not the gate)
+# --------------------------------------------------------------------------- #
+# UP045 (390)  Optional[X] -> X | None          style; the tree is consistent
+# UP006 (68)   Dict/List -> builtin generics    style; same
+# UP037 (34)   quoted annotation unnecessary    style
+# UP017 (28)   timezone.utc -> datetime.UTC     style
+# UP035 (12)   deprecated typing imports        style
+# RUF059 (63)  unused unpacked variable         pervasive in SQLAlchemy rows
+# RUF022 (9)   __all__ ordering                 stylistic
+# E501         line length over 100             many legitimate long strings
+#
+# These are real findings and this milestone does not claim otherwise. They are
+# deferred because applying them is a whole-tree rewrite with no behavioural
+# effect, which belongs in its own change with its own review — not folded into
+# a security and audio milestone.

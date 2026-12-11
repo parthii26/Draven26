@@ -1,0 +1,402 @@
+{
+  "_comment": [
+    "Draven recruitment screening workflow for Dograh v1.53.0.",
+    "DRAFT — not deployed, not tested against a live instance.",
+    "This file is a specification, not a working deployment. Elements marked",
+    "UNVERIFIED depend on behaviour that has not been demonstrated on a call.",
+    "See M2_7_DOGRAH_RECRUITMENT_WORKFLOW.md for the rationale behind each node",
+    "and for the assumptions this draft makes.",
+    "M2.8: the voice-model stack (Deepgram STT -> Groq LLM -> Sarvam TTS) is attached under \"configurations\". The block is a SPECIFICATION: every UUID and api_key is a placeholder. Nothing here is activated."
+  ],
+  "configurations": {
+    "_note": [
+      "Verified against Dograh v1.53.0 source, not deployed.",
+      "Three layers, and the split is enforced by pydantic, not convention:",
+      "  1. provider_connections   -> credentials + connection settings (secrets)",
+      "  2. model_configurations   -> behavioural settings (version 3, pipeline mode)",
+      "  3. this workflow override -> connection UUIDs + optional setting overrides",
+      "A credential in layer 2 or 3 is REJECTED by ServiceSettings.reject_connection_fields.",
+      "API keys are stored in provider_connections.credentials, a plain JSON column",
+      "with no at-rest encryption in v1.53.0. Treat the database as a secret store.",
+      "Storing the keys here is impossible by schema; they are supplied at activation."
+    ],
+    "provider_connections": {
+      "deepgram": {
+        "provider": "deepgram",
+        "credentials": {
+          "api_key": "<DEEPGRAM_API_KEY>"
+        },
+        "connection_settings": {
+          "base_url": "https://api.deepgram.com"
+        }
+      },
+      "groq": {
+        "provider": "groq",
+        "credentials": {
+          "api_key": "<GROQ_API_KEY>"
+        },
+        "connection_settings": {}
+      },
+      "sarvam": {
+        "provider": "sarvam",
+        "credentials": {
+          "api_key": "<SARVAM_API_KEY>"
+        },
+        "connection_settings": {}
+      }
+    },
+    "model_configuration": {
+      "version": 3,
+      "mode": "pipeline",
+      "stt": {
+        "settings": {
+          "model": "nova-3-general",
+          "language": "en-IN",
+          "endpointing_ms": 300
+        }
+      },
+      "llm": {
+        "settings": {
+          "model": "openai/gpt-oss-120b",
+          "temperature": 0.1
+        }
+      },
+      "tts": {
+        "settings": {
+          "model": "bulbul:v4-flash",
+          "voice": "simran_en_conversation",
+          "language": "en-IN",
+          "speed": 1.0
+        }
+      }
+    },
+    "model_configuration_override": {
+      "mode": "pipeline",
+      "stt": {
+        "provider_connection_uuid": "<DEEPGRAM_CONNECTION_UUID>",
+        "settings": {
+          "model": "nova-3-general",
+          "language": "en-IN",
+          "endpointing_ms": 300
+        }
+      },
+      "llm": {
+        "provider_connection_uuid": "<GROQ_CONNECTION_UUID>",
+        "settings": {
+          "model": "openai/gpt-oss-120b",
+          "temperature": 0.1
+        }
+      },
+      "tts": {
+        "provider_connection_uuid": "<SARVAM_CONNECTION_UUID>",
+        "settings": {
+          "model": "bulbul:v4-flash",
+          "voice": "simran_en_conversation",
+          "language": "en-IN",
+          "speed": 1.0
+        }
+      }
+    },
+    "llm_fallback": {
+      "_note": [
+        "FallbackPolicy version 1. Only meaningful with a non-Dograh primary",
+        "LLM (require_byok_llm_fallback), which Groq satisfies. Max 2 rules,",
+        "one per condition, enforced by unique_conditions.",
+        "Targets are LEFT EMPTY on purpose: naming a second provider would mean",
+        "verifying a fourth vendor, and every rule.target needs its own",
+        "provider_connection_uuid. Leaving this empty is the honest state."
+      ],
+      "version": 1,
+      "rules": []
+    },
+    "behaviour": {
+      "_note": [
+        "Read from source; these are the values that decide how a stall or a",
+        "silent candidate is handled. Documented here, not configured here."
+      ],
+      "llm_no_output_fallback_ms": 1500,
+      "llm_no_output_fallback_range_ms": [
+        100,
+        10000
+      ],
+      "deepgram_endpointing_ms": 300,
+      "deepgram_endpointing_range_ms": [
+        10,
+        2000
+      ],
+      "deepgram_flux_eot_timeout_ms": 3000,
+      "final_extraction_timeout_s": 20.0,
+      "termination_grace_s": 20.0
+    },
+    "transport": {
+      "_note": "The telephone leg is separate from the voice-model workflow, as required.",
+      "provider": "vobiz",
+      "audio_content_type": "audio/x-mulaw;rate=8000",
+      "vobiz_sample_rate": 8000,
+      "pipeline_max_sample_rate": 16000,
+      "consequence": "Sarvam output is generated wideband and resampled to 8 kHz narrowband."
+    }
+  },
+  "name": "Draven Recruitment Screening (draft)",
+  "version": 1,
+  "nodes": [
+    {
+      "id": "draven-start-call",
+      "type": "startCall",
+      "position": {
+        "x": 0,
+        "y": 0
+      },
+      "data": {
+        "name": "Start Call",
+        "greeting": "This call is from Draven, and I am an AI assistant, not a human. This call is about the {{job_title}} role you applied for. Would you like to continue?",
+        "allow_interrupt": false,
+        "wait_for_user_response": true,
+        "wait_for_user_response_timeout": 20,
+        "detect_voicemail": true,
+        "prompt": "You are an AI assistant calling on behalf of Draven about a job application. You must never claim to be human."
+      },
+      "_note": [
+        "The greeting is a FIXED string, not a generated one. Verified: the engine",
+        "calls queue_node_opening(generate_if_no_greeting=True), so a configured",
+        "greeting is spoken verbatim via TTS and only falls back to the LLM when",
+        "none is configured. A fixed greeting is the only way to guarantee the same",
+        "disclosure wording on every call.",
+        "UNVERIFIED: that the greeting plays before the model produces anything,",
+        "and that wait_for_user_response reliably holds the node."
+      ]
+    },
+    {
+      "id": "draven-consent",
+      "type": "agentNode",
+      "position": {
+        "x": 320,
+        "y": 0
+      },
+      "data": {
+        "name": "Disclosure and consent",
+        "prompt": "The candidate has just heard that this is an AI assistant calling about their application. Determine whether they agree to continue. If they say no, or ask not to be contacted, or are unsure, do not proceed: call the End Call tool immediately with reason 'consent_declined'. Do not ask any screening question until they have clearly agreed. Never state or imply that you are a human. If they ask whether the call is recorded, say that you cannot record the call and that their answers are used only to assess this application.",
+        "allow_interrupt": true,
+        "wait_for_user_response": true,
+        "wait_for_user_response_timeout": 25,
+        "extraction_enabled": true,
+        "extraction_prompt": "From the candidate's own words, decide whether they explicitly agreed to continue this AI-assisted screening call about their application. Only an unambiguous agreement counts as granted. Silence, a question, or a vague reply is 'unknown'.",
+        "extraction_variables": [
+          {
+            "name": "ai_disclosure_status",
+            "type": "string",
+            "prompt": "Did the call begin with the AI disclosure clause being spoken before any screening question? Reply 'acknowledged' only if the candidate explicitly confirmed they understood this is an AI assistant. Reply 'declined' if they said no or asked not to continue. Otherwise reply 'unknown'."
+          },
+          {
+            "name": "ai_processing_consent",
+            "type": "string",
+            "prompt": "Did the candidate explicitly agree to having their answers used to assess this application? Reply 'granted' only for an unambiguous yes. Reply 'declined' for an unambiguous no. Otherwise reply 'unknown'."
+          }
+        ],
+        "tool_uuids": [
+          "draven-end-call-tool"
+        ]
+      },
+      "_note": [
+        "UNVERIFIED — the central limitation. STT and transcription are active from",
+        "the moment the call connects, before this node runs. The consent gate",
+        "'holds inference only' (the answer-supervisor processor's own docstring),",
+        "so anything the candidate says before agreeing has already been",
+        "transcribed. Nothing in Dograh can collect consent before processing",
+        "starts: there is no IVR or DTMF node in v1.53.0.",
+        "The extraction_variables are written by an LLM reading the transcript. A",
+        "workflow can be built that always reports 'granted'. These fields are a",
+        "claim, not proof, until a recorded demonstration shows the clause spoken",
+        "and the answer given."
+      ]
+    },
+    {
+      "id": "draven-screening",
+      "type": "agentNode",
+      "position": {
+        "x": 640,
+        "y": 0
+      },
+      "data": {
+        "name": "Screening questions",
+        "prompt": "Ask the following questions one at a time, in order, and let the candidate finish before asking the next. If they interrupt, stop speaking and address what they said. If at any point they withdraw permission, say 'Thank you, I will stop here and remove your application from AI screening' and call the End Call tool with reason 'consent_withdrawn'. If they ask to speak to a human, or raise a grievance, stop screening and call the End Call tool with reason 'human_requested'. Do not ask anything that is not on this list, and never ask about age, gender, marital status, religion, caste, health, disability or family plans.",
+        "allow_interrupt": true,
+        "wait_for_user_response": true,
+        "wait_for_user_response_timeout": 30,
+        "extraction_enabled": true,
+        "extraction_prompt": "Extract the candidate's answers to the screening questions from the conversation. Record only what the candidate actually said; leave a field empty rather than inferring an answer.",
+        "extraction_variables": [
+          {
+            "name": "years_experience",
+            "type": "number",
+            "prompt": "How many years of relevant experience did the candidate state? Empty if not stated."
+          },
+          {
+            "name": "current_role",
+            "type": "string",
+            "prompt": "What is the candidate's current or most recent job title, as they described it? Empty if not stated."
+          },
+          {
+            "name": "notice_period",
+            "type": "string",
+            "prompt": "What notice period did the candidate state? Empty if not stated."
+          },
+          {
+            "name": "expected_salary",
+            "type": "string",
+            "prompt": "What compensation expectation did the candidate state, in their own words? Empty if not stated."
+          },
+          {
+            "name": "ai_permission_withdrawn",
+            "type": "boolean",
+            "prompt": "Did the candidate explicitly withdraw or revoke permission to be screened by an AI, at any point in the call? True only for an explicit withdrawal."
+          },
+          {
+            "name": "end_reason",
+            "type": "string",
+            "prompt": "Why did the call end? One of: completed, consent_withdrawn, consent_declined, human_requested, no_answer."
+          }
+        ],
+        "tool_uuids": [
+          "draven-end-call-tool"
+        ],
+        "add_global_prompt": true
+      },
+      "_note": [
+        "The prompt forbids discriminatory questions because Indian and DPDP",
+        "obligations, and ordinary fairness, rule them out. This is a prompt-level",
+        "control, not a technical one: the model could still ask.",
+        "UNVERIFIED: that the model reliably calls the End Call tool when asked to",
+        "stop. It is a tool invocation, not a hard interlock."
+      ]
+    },
+    {
+      "id": "draven-final-disclosure",
+      "type": "agentNode",
+      "position": {
+        "x": 960,
+        "y": 0
+      },
+      "data": {
+        "name": "Final disclosure and close",
+        "prompt": "Thank the candidate. Tell them, in one sentence, that their answers will be used only to assess this application and that they can ask for them to be deleted at any time. Then call the End Call tool with reason 'completed'. If they withdraw permission during this closing, call the End Call tool immediately with reason 'consent_withdrawn' instead.",
+        "allow_interrupt": true,
+        "wait_for_user_response": false,
+        "extraction_enabled": true,
+        "extraction_prompt": "Confirm whether the closing statement was delivered and whether permission was withdrawn at the end.",
+        "extraction_variables": [
+          {
+            "name": "ai_permission_withdrawn",
+            "type": "boolean",
+            "prompt": "Did the candidate withdraw permission during the closing? True only for an explicit withdrawal."
+          }
+        ],
+        "tool_uuids": [
+          "draven-end-call-tool"
+        ]
+      },
+      "_note": [
+        "UNVERIFIED: whether the closing completes before the End Call tool fires.",
+        "The tool plays a goodbye message then ends; if no message is configured it",
+        "ends immediately. A goodbye message should be configured on the tool so",
+        "the candidate is not cut off mid-sentence."
+      ]
+    },
+    {
+      "id": "draven-end-node",
+      "type": "endCall",
+      "position": {
+        "x": 1280,
+        "y": 0
+      },
+      "data": {
+        "name": "End Call"
+      },
+      "_note": [
+        "A terminal node. The end_call TOOL is the reliable terminator; this node",
+        "is the graph's exit and keeps the workflow valid."
+      ]
+    },
+    {
+      "id": "draven-webhook",
+      "type": "webhook",
+      "position": {
+        "x": 1280,
+        "y": 240
+      },
+      "data": {
+        "name": "Report outcome to Draven",
+        "enabled": true,
+        "http_method": "POST",
+        "endpoint_url": "https://BACKEND_HOST/api/v1/webhooks/dograh",
+        "payload_template": {
+          "workflow_run_id": "{{workflow_run_id}}",
+          "draven_call_id": "{{initial_context.draven_call_id}}",
+          "ai_disclosure_status": "{{gathered_context.extracted_variables.ai_disclosure_status}}",
+          "ai_processing_consent": "{{gathered_context.extracted_variables.ai_processing_consent}}",
+          "ai_permission_withdrawn": "{{gathered_context.extracted_variables.ai_permission_withdrawn}}",
+          "end_reason": "{{gathered_context.extracted_variables.end_reason}}",
+          "call_status": "{{gathered_context.call_status}}",
+          "call_disposition": "{{gathered_context.call_disposition}}",
+          "duration_seconds": "{{cost_info.call_duration_seconds}}"
+        }
+      },
+      "_note": [
+        "The webhook carries the consent contract Draven reads. The template is",
+        "free-form, which is the only reason this is possible at all.",
+        "UNVERIFIED: whether webhook nodes fire on every termination path, or only",
+        "on a normal completion. If a call ends via the end_call tool mid-graph,",
+        "the webhook node may never be reached. Draven therefore must not treat a",
+        "webhook as the only source of truth — it reconciles from the run record,",
+        "which is authoritative.",
+        "No transcript or recording_url is requested here, deliberately."
+      ]
+    },
+    {
+      "id": "draven-global",
+      "type": "globalNode",
+      "position": {
+        "x": 0,
+        "y": 240
+      },
+      "data": {
+        "name": "Global rules",
+        "prompt": "You are an AI assistant conducting a job screening call for Draven. You are not a human and must never imply that you are. Keep every answer short. Never ask about protected characteristics. Never promise an outcome, a salary, or a start date. If the candidate asks to speak to a person, or complains, stop and end the call politely."
+      },
+      "_note": [
+        "Applied to every agentNode via add_global_prompt."
+      ]
+    },
+    {
+      "id": "draven-end-call-tool",
+      "type": "tool",
+      "data": {
+        "name": "end_screening_call",
+        "category": "end_call",
+        "definition": {
+          "type": "end_call",
+          "config": {
+            "endCallReason": true,
+            "endCallReasonDescription": "One of: completed, consent_withdrawn, consent_declined, human_requested.",
+            "customMessage": "Thank you for your time. Goodbye.",
+            "messageType": "text"
+          }
+        }
+      },
+      "_note": [
+        "Verified from api/schemas/tool.py: EndCallConfig has endCallReason and",
+        "endCallReasonDescription. The message fields (customMessage, messageType)",
+        "come from the c82d4f6a9b10 migration and were not verified against the",
+        "current config schema — confirm in the builder UI before deploying.",
+        "The tool terminates for real: end_call_with_reason queues EndFrame or",
+        "CancelFrame, which ends the line."
+      ]
+    }
+  ],
+  "_unsupported_requirements": {
+    "pre_consent_dtmf": "No IVR or DTMF collection node exists in v1.53.0. Consent cannot be captured by keypress before STT.",
+    "hard_withdrawal_interlock": "Ending a call on withdrawal is a model-invoked tool, not a deterministic rule.",
+    "per_workflow_recording_switch": "Recording is controlled only by the server-wide ENABLE_CALL_RECORDING_UPLOAD variable. There is no workflow, node or tool level switch.",
+    "retention_control": "Dograh exposes no recording or transcript retention setting."
+  }
+}

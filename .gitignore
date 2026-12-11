@@ -1,0 +1,79 @@
+# ---------- Python ----------
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+build/
+develop-eggs/
+dist/
+downloads/
+eggs/
+.eggs/
+lib64/
+parts/
+sdist/
+var/
+wheels/
+*.egg-info/
+.installed.cfg
+*.egg
+
+# ---------- Virtual environments ----------
+.venv/
+venv/
+ENV/
+env/
+.conda/
+
+# ---------- Test / tooling caches ----------
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+.coverage.*
+htmlcov/
+coverage.xml
+
+# ---------- Node / Next.js ----------
+node_modules/
+.next/
+out/
+.turbo/
+.swc/
+*.tsbuildinfo
+next-env.d.ts
+
+# ---------- Secrets & local config ----------
+# Never commit real environment files. Track *.example only.
+.env
+.env.*
+!.env.example
+!.env.local.example
+*.pem
+*.key
+
+# ---------- Local runtime data (SQLite DB, mock call artifacts) ----------
+data/
+*.db
+*.db-journal
+*.sqlite
+*.sqlite3
+storage/
+
+# ---------- Uploads / exports generated at runtime ----------
+backend/var/
+backend/uploads/
+backend/exports/
+
+# ---------- OS / editor noise ----------
+.DS_Store
+Thumbs.db
+desktop.ini
+.idea/
+.vscode/*
+!.vscode/extensions.json
+
+# ---------- Logs ----------
+*.log
+logs/

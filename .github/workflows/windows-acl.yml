@@ -1,0 +1,80 @@
+name: Windows ACL verification
+
+# Why this workflow exists
+# ------------------------
+# The backend suite runs on Linux, where the Win32 `ctypes` calls in
+# `app/security/keyfile.py` cannot execute. The Windows *policy* is covered there
+# through an injected backend, which is not evidence that the real API calls work.
+# This job is the evidence. Without it, "Windows key protection works" is an
+# untested claim.
+#
+# It is deliberately independent of the main test run so that a Windows failure is
+# not masked by a green Linux build, and so that the ACL verification can be run on
+# its own when this file changes.
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'backend/app/security/keyfile.py'
+      - 'backend/app/security/credentials.py'
+      - 'backend/scripts/verify_windows_acl.py'
+      - 'backend/tests/test_m3_0_2_windows_acl_real.py'
+      - '.github/workflows/windows-acl.yml'
+  pull_request:
+    paths:
+      - 'backend/app/security/keyfile.py'
+      - 'backend/app/security/credentials.py'
+      - 'backend/scripts/verify_windows_acl.py'
+      - 'backend/tests/test_m3_0_2_windows_acl_real.py'
+      - '.github/workflows/windows-acl.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  verify-acl:
+    name: Real NTFS DACL verification
+    runs-on: windows-latest
+    defaults:
+      run:
+        working-directory: backend
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r requirements.txt
+          python -m pip install -r requirements-dev.txt
+
+      - name: Confirm the runner is Windows on NTFS
+        run: |
+          python -c "import sys; assert sys.platform == 'win32', sys.platform; print('platform:', sys.platform)"
+
+      # The standalone verifier. Exit 2 means "could not run", and `continue-on-error`
+      # is not used: a run that verified nothing must fail the job, not pass it.
+      - name: Run the standalone ACL verifier
+        run: python scripts/verify_windows_acl.py --json | Tee-Object -FilePath acl-verification.json
+
+      # The same checks, driven through pytest, plus the failure modes the script
+      # does not exercise (rotation, provisioning, a failed apply).
+      - name: Run the Windows ACL test module
+        env:
+          CALL_PROVIDER: mock
+          LOG_LEVEL: WARNING
+        run: python -m pytest tests/test_m3_0_2_windows_acl_real.py -q -rs
+
+      - name: Upload the verification evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-acl-verification
+          path: backend/acl-verification.json
+          if-no-files-found: warn
