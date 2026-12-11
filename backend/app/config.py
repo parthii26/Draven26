@@ -177,6 +177,23 @@ class Settings(BaseSettings):
     #: to the UI. Live activation must stay blocked until both layers are proven.
     provider_recording_suppression_verified: bool = False
 
+    # ---- Provider-side recording controls (M2.7) ---------------------
+    #: Mirrors Dograh's own ``ENABLE_CALL_RECORDING_UPLOAD``. Set this on the
+    #: **Dograh** deployment, not here — it is recorded in Draven only so the
+    #: activation gate and the health endpoint can report what the operator
+    #: claims. Draven cannot read Dograh's environment.
+    dograh_recording_upload_disabled: bool = False
+    #: Whether carrier-side recording has been confirmed off at Vobiz (no trunk
+    #: or integration with Call Recording enabled, no ``<Record>`` verb).
+    #: Confirmed by inspection of the account, which Draven cannot do.
+    carrier_recording_disabled: bool = False
+    #: Acknowledges a limitation that cannot be configured away: with Dograh
+    #: v1.53.0 the audio buffer processor is in the pipeline regardless of the
+    #: upload flag, so call audio is held in process memory for the duration of
+    #: the call. Setting this does not change the behaviour; it records that the
+    #: operator has understood it.
+    in_memory_audio_acknowledged: bool = False
+
     # ---------- Uploads ----------
     max_upload_mb: int = 10
 

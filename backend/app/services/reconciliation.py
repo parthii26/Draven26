@@ -539,7 +539,16 @@ def reconcile_call(
     # can only make the outcome weaker, so a normaliser bug that returns UNKNOWN
     # cannot cause a completed screening to be silently trusted.
     disclosure_proven = snapshot.disclosure_is_proven
-    if outcome is CallOutcome.SCREENING_COMPLETED and not disclosure_proven:
+
+    # M2.7 adds a second, independent blocker beside the disclosure one: a
+    # candidate may have been told they are speaking to an AI and still never
+    # have granted permission for their answers to be processed. Both are
+    # required, and neither may be inferred from the other. A snapshot with no
+    # contract at all permits nothing.
+    consent_proven = snapshot.consent_permits_screening
+    if outcome is CallOutcome.SCREENING_COMPLETED and not (
+        disclosure_proven and consent_proven
+    ):
         outcome = CallOutcome.PARTIAL_SCREENING
         disclosure_gated = True
     else:

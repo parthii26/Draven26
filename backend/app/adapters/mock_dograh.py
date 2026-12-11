@@ -275,6 +275,13 @@ def build_documented_payload(
     # positively knows the answer, modelled on what a real workflow would prove.
     if run.ai_disclosure_status.is_proven:
         gathered["ai_disclosure_status"] = run.ai_disclosure_status.value
+        # M2.7: a workflow that can prove disclosure also asks for permission to
+        # process the answers, and a granted permission is what a compliant
+        # workflow reports. This models the *contract*, not a provider field —
+        # Dograh still has neither. Emitting it keeps the simulated call on the
+        # same gated path a real one would take, so the second gate is exercised
+        # by the whole regression suite rather than only by unit tests.
+        gathered["ai_processing_consent"] = "granted"
     if run.ai_permission_withdrawn:
         gathered["ai_permission_withdrawn"] = True
     # Extracted values live in the same object as the status, exactly as
@@ -678,6 +685,10 @@ class MockDograhAdapter(CallEngineAdapter):
             echoed_draven_call_id=snapshot.echoed_draven_call_id,
             provider_payload_digest=snapshot.provider_payload_digest,
             transcript_url=transcript_url,
+            # M2.7: the simulated payload carries the same disclosure/consent
+            # contract a compliant workflow would emit, so the second gate is on
+            # the ordinary call path rather than only in unit tests.
+            consent_contract=snapshot.consent_contract,
         )
 
     # ------------------------------------------------------------------ #

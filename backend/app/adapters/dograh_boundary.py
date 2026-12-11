@@ -852,7 +852,21 @@ def _transcript_url(payload: Mapping[str, Any]) -> Optional[str]:
     return candidate
 
 
-def normalise_run(payload: Mapping[str, Any], run_id: str) -> EngineRunSnapshot:
+def _verify_consent_contract(payload: Mapping[str, Any]):
+    """Read the M2.7 disclosure/consent contract from a run payload.
+
+    Imported lazily: ``disclosure_contract`` imports ``app.domain_enums`` and the
+    boundary is imported during app start-up, so a module-level import here would
+    be a cycle waiting to happen for no benefit.
+    """
+    from app.adapters.disclosure_contract import verify_contract
+
+    return verify_contract(payload)
+
+
+def normalise_run(
+    payload: Mapping[str, Any], run_id: str, *, consent_contract: Optional[Mapping[str, Any]] = None
+) -> EngineRunSnapshot:
     """Turn a provider run payload into the canonical snapshot.
 
     Pure function. Tested against fixtures built from the documented Dograh
@@ -918,6 +932,11 @@ def normalise_run(payload: Mapping[str, Any], run_id: str) -> EngineRunSnapshot:
         provider_workflow_id=_provider_workflow_id(payload),
         echoed_draven_call_id=_echoed_draven_call_id(payload),
         provider_payload_digest=payload_digest(payload),
+        consent_contract=dict(
+            consent_contract
+            if consent_contract is not None
+            else _verify_consent_contract(payload).to_dict()
+        ),
         # Surfaced, never fetched here: normalisation stays pure, and retrieval
         # is a security operation for ``transcript_fetch``.
         transcript_url=_transcript_url(payload),
@@ -946,6 +965,9 @@ def normalise_with_questions(
         transcript_url=snapshot.transcript_url,
         echoed_draven_call_id=snapshot.echoed_draven_call_id,
         provider_payload_digest=snapshot.provider_payload_digest,
+        # M2.7: carried across explicitly. A field omitted here would silently
+        # reset to the default and drop the consent evidence.
+        consent_contract=snapshot.consent_contract,
     )
 
 
@@ -1145,6 +1167,21 @@ class DograhAdapter(CallEngineAdapter):
                 ),
             },
             "recording_suppression_verified": self.recording_suppression_verified,
+            # M2.7: the live readiness verdict, so anything printing this report
+            # cannot imply the adapter is cleared to dial.
+            "activation": self._activation_summary(),
+        }
+
+    @staticmethod
+    def _activation_summary() -> dict[str, object]:
+        from app.adapters.activation_gate import current_activation_state
+
+        report = current_activation_state()
+        return {
+            "verdict": report.verdict.value,
+            "may_dial_automatically": report.may_dial,
+            "blocked": [g.key for g in report.blocked],
+            "unverified": [g.key for g in report.unverified],
         }
 
     def _assert_activated(self) -> None:
@@ -1279,6 +1316,9 @@ class DograhAdapter(CallEngineAdapter):
                 detail=f"status:{response.status_code}",
             )
 
+        # The consent contract is verified inside ``normalise_run`` from this same
+        # payload, so the two can never disagree. The snapshot is frozen, which is
+        # what makes that guarantee structural rather than a convention.
         return normalise_run(response.body, run_id)
 
     def cancel(self, external_call_id: str, *, reason: str = "") -> bool:

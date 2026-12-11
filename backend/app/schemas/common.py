@@ -58,6 +58,13 @@ class HealthResponse(BaseModel):
     call_provider: str
     simulated_calls_only: bool
     authentication: str
+    #: Whether the deployment may place a real call, and why not.
+    #:
+    #: Always populated so an operator cannot mistake a running instance for one
+    #: that is cleared to dial. ``verdict`` is one of ``ready_for_controlled_test_call``,
+    #: ``conditionally_ready`` or ``not_ready``; ``may_dial_automatically`` is
+    #: always false, because a test call is placed by a person.
+    call_readiness: dict = Field(default_factory=dict)
     timestamp: datetime
 
 

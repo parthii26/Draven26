@@ -26,7 +26,7 @@ from __future__ import annotations
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
 from enum import StrEnum
-from typing import Any, List, Optional, Sequence
+from typing import Any, List, Mapping, Optional, Sequence
 
 from app.domain_enums import AiDisclosureStatus, CallOutcome, CallStatus
 
@@ -182,6 +182,26 @@ class EngineRunSnapshot:
     #: ``None`` means the provider returned no location (or an unusable one). It
     #: never means "the transcript was empty".
     transcript_url: Optional[str] = None
+
+    #: The workflow's disclosure/consent contract, as verified by
+    #: ``app.adapters.disclosure_contract``. An empty mapping means no contract
+    #: was read, which must be treated as "no consent evidenced" rather than
+    #: "consent not required".
+    #:
+    #: Kept as a plain dict rather than a typed object so the adapter layer stays
+    #: free of domain coupling and the reconciler can persist it verbatim to the
+    #: audit trail.
+    consent_contract: Mapping[str, Any] = field(default_factory=dict)
+
+    @property
+    def consent_permits_screening(self) -> bool:
+        """Whether the contract on this snapshot permits a completed screening.
+
+        Defaults to False: a snapshot with no contract cannot permit anything.
+        """
+        if not self.consent_contract:
+            return False
+        return bool(self.consent_contract.get("permits_screening", False))
 
     @property
     def is_terminal(self) -> bool:

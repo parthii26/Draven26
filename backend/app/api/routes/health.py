@@ -11,6 +11,7 @@ from app import __version__
 from app.api import deps  # noqa: F401  (kept for symmetry / future use)
 from app.config import settings
 from app.db import get_db
+from app.adapters.activation_gate import current_activation_state
 from app.adapters.conversation import SCRIPT_VERSION, disclosure_text
 from app.domain_enums import (
     AiDisclosureStatus,
@@ -59,6 +60,9 @@ def health(db: Session = Depends(get_db)) -> HealthResponse:
         authentication=(
             "disabled (local development only)" if not settings.auth_enabled else "enabled"
         ),
+        # The gate set is computed, not configured: it reflects verified provider
+        # capability, so it cannot be flipped to "ready" by an environment variable.
+        call_readiness=current_activation_state().to_dict(),
         timestamp=datetime.now(timezone.utc),
     )
 
