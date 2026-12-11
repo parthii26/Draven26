@@ -6,8 +6,8 @@ verified, what is missing, and what the first controlled real call requires.
 
 - Branch `arena/f7ef523c-draven26`, based on `2d58447`.
 - Schema **v6** (migration 6 adds `calls.provider_context`).
-- Test suite: **1445 passed, 17 skipped** (the 17 are the Windows-ACL tests, which require
-  a Windows runner).
+- Test suite: **1449 passed, 17 skipped** (the 17 are the Windows-ACL tests, which require
+  a Windows runner; see §6.1 — the first real Windows CI run exposed a bug in them).
 - `CALL_PROVIDER` is still `mock`; `dograh_enabled` is false; recording is disabled;
   the activation gate still reports `may_dial=False`, verdict `NOT_READY`.
 
@@ -247,7 +247,7 @@ Dograh is not forked.
 
 ### Automated
 
-- `pytest`: **1445 passed, 17 skipped** (Windows-only ACL tests).
+- `pytest`: **1449 passed, 17 skipped** (Windows-only ACL tests).
 - `ruff check app/ tests/`: clean. `ruff format --check` on every touched file: clean.
 - Four pre-existing tests changed, each because an invariant legitimately moved — no
   test deleted, skipped or weakened:
@@ -270,6 +270,43 @@ Dograh is not forked.
 | another call's valid secret | 404 — does not act on the first call |
 | mock call forced through the gate | 404 — a simulated call can never be gated |
 | replay of a grant | one grant event, stream redelivered (idempotent) |
+
+### 6.1 Windows ACL verification — first real run, and what it caught
+
+The Windows ACL path had been carried as **PENDING EXECUTION** through M3.0.2 precisely
+because it needs a Windows runner. The first real CI run (`Real NTFS DACL verification`)
+executed it and failed immediately:
+
+```
+AttributeError: module 'app.security.keyfile' has no attribute 'provision_key_file'.
+Did you mean: 'protect_key_file'?
+```
+
+`provision_key_file` exists — it lives in `app.security.credentials`, which owns key
+material and returns a `CredentialKeyStatus`. `keyfile` owns only platform protection.
+Six call sites across `scripts/verify_windows_acl.py` and the Windows test module named
+the wrong module. The suite was green for a whole milestone while the code was broken,
+because the call sits behind `skipif(not is_windows())`.
+
+A second defect was hiding directly behind the first. `test_provisioning_refuses_to_
+overwrite_an_existing_key` expected `KeyFileProtectionError`, but refusing to overwrite
+is a *store* policy decision and raises `CredentialStoreError` (verified: it is not a
+subclass). That assertion could only ever have failed on Windows — on the one module
+that never runs elsewhere.
+
+Both are fixed. The provisioning logic was then exercised on Linux against a fake
+`AclBackend`, driving the real policy code rather than skipping it: `acceptable=True`,
+`protection_verified=True`, inheritance removed, only the owner's SID present, and an
+overwrite refused with the key bytes unchanged.
+
+**A guard now prevents the class of bug.** `tests/test_m3_1_static_symbol_resolution.py`
+parses every source file, resolves each `module.attribute` reference bound by
+`from app.x import y`, and asserts it exists — 1791 references across 128 files. It needs
+no Windows, so this cannot regress silently again. Verified by reintroducing the original
+line: the guard fails with the exact file and line, and passes once restored.
+
+**Status: still PENDING EXECUTION.** The fix is done, but a green CI run has not yet been
+observed, and per M3.0 §8 that is not recorded as resolved until it is.
 
 ### Browser workflow
 
