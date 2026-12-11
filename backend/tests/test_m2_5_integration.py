@@ -696,8 +696,8 @@ def test_incomplete_runs_become_incomplete_not_failed(client, ready, db):
 def test_the_schema_reaches_the_latest_version():
     """The schema is at the newest migration and that version is applied.
 
-    M3.0.1 added migration 4 (``disclosure_contract``) and M3.0.2 added migration
-    5 (``consent_events``). The assertion is against ``LATEST_VERSION`` as well as
+    M3.0.1 added migration 4 (``disclosure_contract``), M3.0.2 added migration 5
+    (``consent_events``) and M3.1 added migration 6 (``telephony``). The assertion is against ``LATEST_VERSION`` as well as
     the literal, so it catches both a dropped migration and a bumped constant that
     no migration backs.
     The specific version is still pinned, so an *unexpected* change is caught
@@ -705,7 +705,7 @@ def test_the_schema_reaches_the_latest_version():
     """
     from app.schema import LATEST_VERSION, current_version
 
-    assert LATEST_VERSION == 5
+    assert LATEST_VERSION == 6
     assert current_version() == LATEST_VERSION
 
 

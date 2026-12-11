@@ -342,6 +342,35 @@ def _migration_005_down(engine: Engine) -> None:
         table.drop(bind=engine, checkfirst=True)
 
 
+def _migration_006_telephony(engine: Engine) -> None:
+    """Add ``calls.provider_context``, the per-call telephony plumbing (M3.1).
+
+    Additive ``ALTER TABLE`` guarded by an inspector check, matching migration 003.
+    A fresh database gets the column from ``create_all``; an existing one gets it
+    here, so an upgraded deployment does not fail its first real call with
+    "no such column: calls.provider_context".
+    """
+    from app.db import Base
+
+    Base.metadata.create_all(bind=engine)
+
+    inspector = inspect(engine)
+    if "calls" not in inspector.get_table_names():
+        return
+    existing = {column["name"] for column in inspector.get_columns("calls")}
+    if "provider_context" in existing:
+        return
+    with engine.begin() as connection:
+        connection.execute(
+            text("ALTER TABLE calls ADD COLUMN provider_context JSON NOT NULL DEFAULT '{}'")
+        )
+
+
+def _migration_006_down(engine: Engine) -> None:
+    """Leave the column in place; see migration 003's reasoning."""
+    _ = engine
+
+
 MIGRATIONS: List[Migration] = [
     Migration(1, "initial_schema", _migration_001_initial),
     Migration(2, "async_calls", _migration_002_async_calls, _migration_002_down),
@@ -362,6 +391,12 @@ MIGRATIONS: List[Migration] = [
         "consent_events",
         _migration_005_consent_events,
         _migration_005_down,
+    ),
+    Migration(
+        6,
+        "telephony",
+        _migration_006_telephony,
+        _migration_006_down,
     ),
 ]
 

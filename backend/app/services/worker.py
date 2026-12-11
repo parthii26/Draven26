@@ -223,14 +223,30 @@ class CallWorker:
         full_name = candidate.full_name if candidate is not None else ""
         first_name = full_name.split()[0] if full_name.strip() else "there"
 
+        # ---- Pre-consent gate preparation (M3.1) -------------------- #
+        #
+        # The gate secret must exist *before* the dial, because Vobiz fetches the
+        # consent prompt the instant the candidate answers and can post the DTMF
+        # decision before ``initiate`` has even returned. Persisting it here, and
+        # committing before dialling, closes that window: an unmatched callback is
+        # refused rather than accepted against a missing secret.
+        gate_secret = ""
+        if getattr(self.adapter, "name", "") == "vobiz":
+            from app.services import consent_gate_vobiz as gate
+
+            gate_secret = gate.new_call_secret()
+            gate.store_call_secret(call, gate_secret)
+            db.commit()
+
         request = InitiateCallRequest(
             draven_call_id=call.id,
             candidate_first_name=first_name,
             candidate_phone=candidate.phone_number if candidate is not None else "",
             job_title=vacancy.title if vacancy is not None else "",
             questions=questions,
-            # Recording is disabled for all of M2.
+            # Recording is disabled for all of M2 and M3.
             recording_permitted=False,
+            consent_gate_secret=gate_secret,
         )
 
         try:

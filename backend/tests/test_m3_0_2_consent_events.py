@@ -493,18 +493,43 @@ class TestSimulatedGrantsAuthoriseNothing:
         ):
             assert source.may_authorise_real_calling is False
 
-    def test_no_application_code_writes_an_externally_verified_event(self):
-        """The one value that could authorise a call must be unreachable."""
+    def test_only_the_dtmf_gate_may_write_an_externally_verified_event(self):
+        """Exactly one module may produce the value that authorises real calling.
+
+        M3.0.2 asserted *nobody* could, because no gate existed. M3.1 builds the real
+        DTMF gate, so the value now has a legitimate producer — and the invariant
+        moves rather than disappearing: it must come from that one module and nowhere
+        else. A second producer anywhere in the package would mean a pathway to
+        "verified consent" that is not the verified gate.
+        """
         from pathlib import Path
 
         app_dir = Path(__file__).resolve().parents[1] / "app"
+        allowed = {"domain_enums.py", "consent_gate_vobiz.py"}
         offenders = [
             str(p.relative_to(app_dir))
             for p in app_dir.rglob("*.py")
             if "ConsentEventSource.EXTERNALLY_VERIFIED" in p.read_text()
-            and p.name != "domain_enums.py"
+            and p.name not in allowed
         ]
         assert offenders == [], offenders
+
+    def test_the_gate_only_writes_it_after_a_real_dtmf_decision(self):
+        """The producer must be the gate, and the gate must be provider-gated.
+
+        Two conditions, both required, so the single producer cannot be repurposed as
+        a way to mint verified consent for a simulated call.
+        """
+        from pathlib import Path
+
+        source = (
+            Path(__file__).resolve().parents[1] / "app/services/consent_gate_vobiz.py"
+        ).read_text()
+        # It refuses any call whose provider is not 'vobiz'.
+        assert '"vobiz"' in source and "call.call_provider" in source
+        # And the capture method is DTMF, never a simulated or spoken grant.
+        assert "ConsentCaptureMethod.DTMF" in source
+        assert "ConsentCaptureMethod.TEST_DOUBLE" not in source
 
     def test_the_defaults_are_the_safe_ones(self, call_id):
         """A caller who specifies nothing gets a simulated event, not a real one."""

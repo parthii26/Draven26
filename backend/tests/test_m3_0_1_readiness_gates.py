@@ -85,13 +85,25 @@ class TestPreConsentBlockerIsPreserved:
         assert any("DTMF" in p for p in report.problems)
 
     def test_the_gate_boundary_is_not_imported_by_the_application(self):
-        """Defining the contract must not accidentally wire it in."""
+        """Defining the contract must not accidentally wire it in.
+
+        Scans for an actual *import* of ``app.adapters.consent_gate``. A plain
+        substring search was correct until M3.1 introduced a ``consent_gate_secret``
+        field name and a second, implemented gate; matching those would have made the
+        test fail for a reason unrelated to its property.
+        """
         app_dir = Path(__file__).resolve().parents[1] / "app"
-        importers = [
-            str(p.relative_to(app_dir))
-            for p in app_dir.rglob("*.py")
-            if p.name != "consent_gate.py" and "consent_gate" in p.read_text()
-        ]
+        importers: list[str] = []
+        for path in app_dir.rglob("*.py"):
+            if path.name in ("consent_gate.py", "consent_gate_vobiz.py"):
+                continue
+            text = path.read_text()
+            if (
+                "from app.adapters.consent_gate import" in text
+                or "from app.adapters import consent_gate" in text
+                or "adapters.consent_gate." in text
+            ):
+                importers.append(str(path.relative_to(app_dir)))
         assert importers == [], importers
 
 

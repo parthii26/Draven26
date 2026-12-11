@@ -455,6 +455,16 @@ class Call(TimestampMixin, Base):
     provider_payload_snapshot: Mapped[Optional[str]] = mapped_column(
         Text, nullable=True
     )
+    #: Per-call operational context the provider path needs but that is not part of
+    #: the screening record: the consent-gate secret for a Vobiz call, the gateway
+    #: transfer id, and anything else the telephony layer must remember between the
+    #: dial and the DTMF webhook. JSON rather than a column per field, because this
+    #: is plumbing that changes with the provider, not data an HR reader consults.
+    #:
+    #: **Never holds a credential or key material.** The consent-gate secret is a
+    #: random per-call nonce, single-use and worthless after the call ends; it is
+    #: kept here so the webhook can be authenticated against this specific call.
+    provider_context: Mapped[dict] = mapped_column(JSON, nullable=False, default=dict)
     provider_payload_fetched_at: Mapped[Optional[datetime]] = mapped_column(
         DateTime(timezone=True), nullable=True
     )

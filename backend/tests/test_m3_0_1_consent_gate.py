@@ -381,9 +381,18 @@ class TestBoundaryIsInert:
         app_dir = Path(__file__).resolve().parents[1] / "app"
         importers = []
         for path in app_dir.rglob("*.py"):
-            if path.name == "consent_gate.py":
+            text = path.read_text()
+            imports_contract = (
+                "from app.adapters.consent_gate import" in text
+                or "from app.adapters import consent_gate" in text
+                or "adapters.consent_gate." in text
+            )
+            if path.name in ("consent_gate.py", "consent_gate_vobiz.py"):
+                # ``consent_gate.py`` is the contract itself; ``consent_gate_vobiz.py``
+                # is M3.1's real DTMF gate, a different boundary with a real
+                # counterparty. Neither imports the contract.
                 continue
-            if "consent_gate" in path.read_text():
+            if imports_contract:
                 importers.append(str(path.relative_to(app_dir)))
         assert importers == [], importers
 

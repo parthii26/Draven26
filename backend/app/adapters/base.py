@@ -111,6 +111,15 @@ class InitiateCallRequest:
     #: service passes ``False`` regardless of permission; the field exists so an
     #: adapter cannot silently decide to record.
     recording_permitted: bool = False
+    #: The pre-consent gate secret for this call (M3.1).
+    #:
+    #: Supplied by the caller rather than generated here, because the secret must be
+    #: persisted **before** the dial so the DTMF webhook can be authenticated against
+    #: this specific call. A secret minted inside ``initiate`` would be visible only
+    #: after Vobiz had already been told to dial, and the first callback can arrive
+    #: before that value is stored. Empty means "generate one", which is only correct
+    #: for a simulator.
+    consent_gate_secret: str = ""
     #: Ask the simulator to leave some fields unanswered.
     #:
     #: False for every real call: a screening is expected to extract all twelve

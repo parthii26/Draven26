@@ -1363,6 +1363,12 @@ def get_call_adapter() -> CallEngineAdapter:
 
         if provider == "mock":
             _adapter_singleton = MockDograhAdapter()
+        elif provider == "vobiz":
+            # Real telephony with a pre-consent gate. Constructing refuses when the
+            # wiring is incomplete, so a half-configured deployment cannot dial.
+            from app.adapters.vobiz_engine import VobizEngineAdapter
+
+            _adapter_singleton = VobizEngineAdapter.from_settings(settings)
         elif provider == DOGRAH_PROVIDER:
             from app.adapters.dograh_boundary import DograhAdapter
 

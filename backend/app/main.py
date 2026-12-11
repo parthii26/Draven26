@@ -20,10 +20,13 @@ from app.api.routes import (
     dashboard,
     health,
     jobs,
+    provider_status,
+    telephony,
     webhooks,
 )
 from app.config import settings
 from app.errors import register_exception_handlers
+from app.middleware.consent_redaction import ConsentSecretRedactionMiddleware
 from app.schema import init_db
 from app.utils.redaction import secret_value
 
@@ -72,6 +75,11 @@ app.add_middleware(
     allow_headers=["Content-Type", "Accept"],
 )
 
+# Strip the consent-gate secret out of the request line before anything can log it.
+# Must be added before the app starts serving; order with CORSMiddleware is
+# irrelevant because it touches only telephony callback paths, which are not CORS.
+app.add_middleware(ConsentSecretRedactionMiddleware)
+
 register_exception_handlers(app)
 
 API_PREFIX = "/api"
@@ -83,6 +91,11 @@ app.include_router(jobs.router, prefix=API_PREFIX)
 app.include_router(applications.router, prefix=API_PREFIX)
 app.include_router(calls.router, prefix=API_PREFIX)
 # The webhook receiver is a machine-facing endpoint: no CORS, no JSON envelope.
+# Vobiz callbacks are machine-to-machine XML, not JSON, so they are mounted
+# with the same prefix but must never pass through the JSON error envelope
+# (see app/api/routes/telephony.py).
+app.include_router(provider_status.router, prefix=API_PREFIX)
+app.include_router(telephony.router, prefix=API_PREFIX)
 app.include_router(webhooks.router, prefix=API_PREFIX)
 
 

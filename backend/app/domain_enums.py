@@ -907,8 +907,16 @@ class ConsentEventSource(StrEnum):
     TEST_HARNESS = "test_harness"
     #: A real engine reported it on a real call. No code path produces this today.
     ENGINE_REPORTED = "engine_reported"
-    #: An external DTMF/IVR gate whose identity was independently verified. Requires
-    #: the gate that does not exist; unreachable in this build.
+    #: An external DTMF/IVR gate whose identity was independently verified.
+    #:
+    #: **Now reachable (M3.1), and only through one path.** The Vobiz consent gate
+    #: receives the DTMF digit on a server endpoint authenticated by a per-call
+    #: secret, validates it against the digit the fixed prompt asked for, and
+    #: persists the event before any audio may reach the conversation engine. That
+    #: is the "independently trusted and authorised" source the whole architecture
+    #: was waiting for. It is still gated: the call must be Vobiz-backed and
+    #: ``activation_gate`` must permit dialling, which it does not while the
+    #: pre-consent blocker is open.
     EXTERNALLY_VERIFIED = "externally_verified"
 
     @property
