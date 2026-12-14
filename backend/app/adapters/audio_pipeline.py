@@ -116,6 +116,32 @@ PATH: tuple[Stage, ...] = (
 )
 
 
+#: Gemini Live's rates, as the GA model documents them: 16 kHz 16-bit LE mono PCM in,
+#: 24 kHz mono PCM out. Neither matches the telephone leg, so both directions need a
+#: real resampling stage — this is the specific claim "WebSocket connected" cannot make.
+GEMINI_INPUT_RATE = 16_000
+GEMINI_OUTPUT_RATE = 24_000
+
+#: The realtime (Gemini Live) path, inbound then outbound.
+#:
+#: Inbound: the caller's 8 kHz µ-law is expanded to linear16, then upsampled to 16 kHz.
+#: Outbound: Gemini's 24 kHz PCM is downsampled to 8 kHz and recompanded to µ-law.
+#:
+#: The upsampling stage cannot invent bandwidth. A 3.4 kHz telephone signal is band-limited
+#: at the carrier; resampling it to 16 kHz produces 16 kHz-sampled audio that still carries
+#: only ~3.4 kHz of content. That is a property of the line, not a defect in the bridge, and
+#: it is stated here so nobody later reads "16 kHz" as "wideband".
+GEMINI_INBOUND_PATH: tuple[Stage, ...] = (
+    Stage("vobiz_wire_in", VOBIZ_RATE, VOBIZ_RATE, Format.MULAW, Format.LINEAR16),
+    Stage("in_to_gemini", VOBIZ_RATE, GEMINI_INPUT_RATE, Format.LINEAR16, Format.LINEAR16),
+)
+
+GEMINI_OUTBOUND_PATH: tuple[Stage, ...] = (
+    Stage("gemini_to_out", GEMINI_OUTPUT_RATE, VOBIZ_RATE, Format.LINEAR16, Format.LINEAR16),
+    Stage("vobiz_wire_out", VOBIZ_RATE, VOBIZ_RATE, Format.LINEAR16, Format.MULAW),
+)
+
+
 def nyquist(rate: int) -> int:
     """The Nyquist frequency: the highest frequency a rate can represent."""
     return rate // 2

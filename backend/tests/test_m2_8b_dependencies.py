@@ -39,7 +39,7 @@ class TestManifestExistsAndParses:
 
     def test_it_records_the_dograh_version_the_providers_were_verified_against(self, manifest):
         # Everything in provider_stack and audio_pipeline was read from this tree.
-        assert manifest["dograh"]["version"] == "1.53.0"
+        assert manifest["dograh"]["version"] == "1.54.0"
 
     def test_it_records_that_dograh_does_not_pin_pipecat(self, manifest):
         assert manifest["dograh"]["pins_pipecat"] is False

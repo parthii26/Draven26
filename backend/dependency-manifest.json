@@ -39,9 +39,9 @@
     ]
   },
   "dograh": {
-    "version": "1.53.0",
-    "source": "dograh-hq/dograh, tag dograh-v1.53.0",
-    "released": "2026-11-30",
+    "version": "1.54.0",
+    "source": "dograh-hq/dograh, tag dograh-v1.54.0",
+    "released": "2026-12-12",
     "pins_pipecat": false,
     "lockfile_for_pipecat_chain": null,
     "pinned_voice_sdk": "tuner-pipecat-sdk==0.3.1"
@@ -63,7 +63,12 @@
   "tuner_pipecat_sdk": {
     "version": "0.3.1",
     "requires_python": "<3.14,>=3.11",
-    "runtime_dependencies": ["httpx>=0.27", "loguru~=0.7.2", "pipecat-ai>=1.0.0", "pydantic>=2.0"],
+    "runtime_dependencies": [
+      "httpx>=0.27",
+      "loguru~=0.7.2",
+      "pipecat-ai>=1.0.0",
+      "pydantic>=2.0"
+    ],
     "role": "observability/telemetry SDK; it does not implement STT, TTS or audio conversion"
   },
   "verified_source_facts": {
@@ -84,7 +89,10 @@
     "resampler_class": "SincStreamAudioResampler",
     "resampler_passband_fraction": 0.9,
     "default_text_aggregation": "sentence",
-    "sentence_aggregation_latency_ms": [200, 300],
+    "sentence_aggregation_latency_ms": [
+      200,
+      300
+    ],
     "push_silence_after_stop_default": false,
     "dograh_silence_time_s_is_inert": true
   }

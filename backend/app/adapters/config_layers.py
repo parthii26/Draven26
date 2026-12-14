@@ -195,15 +195,105 @@ def _looks_like_secret(value: str) -> bool:
     return False
 
 
+def _validate_realtime_configuration(report: LayerReport, configuration: Mapping[str, Any]) -> None:
+    """Validate a Layer B payload in ``realtime`` mode (M3.2, Gemini Live).
+
+    Realtime mode is structurally different from pipeline mode: there is no separate
+    STT, LLM or TTS, because one speech-to-speech model does all three. So the checks
+    are inverted — the pipeline sections must be *absent*, not merely valid, because
+    a payload carrying both modes is ambiguous and Dograh would pick one silently.
+
+    The provider values are checked against
+    :mod:`app.adapters.gemini_realtime`, which was derived from Dograh 1.54.0's source,
+    so a typo or an unsupported language fails here rather than at first call.
+    """
+    from app.adapters import gemini_realtime as gem
+
+    for role in ("stt", "llm", "tts"):
+        if role in configuration:
+            report.problems.append(
+                f"realtime mode must not carry a '{role}' section: a speech-to-speech "
+                f"model supplies it, and a payload with both is ambiguous"
+            )
+
+    section = configuration.get("realtime")
+    if not isinstance(section, Mapping):
+        report.problems.append("realtime section is missing or not a mapping")
+        return
+
+    stray = set(section) - {"settings"}
+    if stray:
+        report.problems.append(
+            f"{LAYER_MODEL} realtime has keys {sorted(stray)} outside 'settings'"
+        )
+    settings = section.get("settings")
+    if not isinstance(settings, Mapping):
+        report.problems.append("realtime.settings is missing or not a mapping")
+        return
+
+    report.keys_checked += len(settings)
+    allowed = {"provider", "model", "voice", "language"}
+    unknown = set(settings) - allowed
+    if unknown:
+        report.problems.append(
+            f"{LAYER_MODEL} realtime has fields Dograh 1.54.0 does not accept: {sorted(unknown)}"
+        )
+    for key, expected in gem.CONTRACT.model_settings.items():
+        actual = settings.get(key)
+        if actual != expected:
+            report.problems.append(
+                f"{LAYER_MODEL} realtime {key} must be {expected!r}; got {actual!r}"
+            )
+    # The language guard is separate from the equality check above, because the
+    # tempting wrong value ('en-IN') is the one worth naming explicitly in the error.
+
+    if isinstance(settings.get("language"), str):
+        from app.adapters.gemini_realtime import (
+            _validate_language as _validate_realtime_language,
+            english_only_screening_ok,
+        )
+
+        problem = _validate_realtime_language(settings["language"])
+        if problem:
+            report.problems.append(problem)
+        # Draven screens in English only. A non-English primary subtag would relax
+        # that, so it is rejected here rather than discovered from a transcript.
+        if not english_only_screening_ok(settings["language"]):
+            report.problems.append(
+                f"realtime language {settings['language']!r} is not English; the "
+                "screening conversation is English-only ('en-IN' qualifies)."
+            )
+
+
 def validate_model_configuration(configuration: Mapping[str, Any]) -> LayerReport:
-    """Validate a Layer B payload before it is stored."""
+    """Validate a Layer B payload before it is stored.
+
+    Two modes are accepted: ``pipeline`` (Deepgram → Groq → Sarvam, the M2.8 stack) and
+    ``realtime`` (Gemini Live speech-to-speech, M3.2). Anything else is rejected.
+    """
     report = LayerReport()
     report.layers_checked.append(LAYER_MODEL)
 
-    if configuration.get("mode") != "pipeline":
+    mode = configuration.get("mode")
+    if mode == "realtime":
+        if configuration.get("version") != 3:
+            report.problems.append(
+                f"version must be 3 (ModelConfigurationSpec declares "
+                f"Literal[3]); got {configuration.get('version')!r}"
+            )
+        top_level = set(configuration) - {"version", "mode", "realtime"}
+        if top_level:
+            report.problems.append(
+                f"{LAYER_MODEL} has unverified top-level keys {sorted(top_level)}"
+            )
+        _validate_realtime_configuration(report, configuration)
+        return report
+
+    if mode != "pipeline":
         report.problems.append(
-            "mode must be 'pipeline': ModelConfigurationSpec requires stt and tts "
-            "in pipeline mode, and this stack has no realtime service"
+            f"mode must be 'pipeline' or 'realtime'; got {mode!r}. In pipeline mode "
+            "ModelConfigurationSpec requires stt, llm and tts; in realtime mode it "
+            "requires a single 'realtime' section and none of those three."
         )
     if configuration.get("version") != 3:
         report.problems.append(

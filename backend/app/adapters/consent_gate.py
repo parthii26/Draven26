@@ -362,7 +362,7 @@ GATE_REQUIREMENTS: tuple[GateRequirement, ...] = (
         key="dtmf_decode",
         requirement="DTMF is decoded on the gate, not by Dograh.",
         why=(
-            "Dograh v1.53.0 has no DTMF handler on the Vobiz/Plivo media path; the "
+            "Dograh v1.53.0-1.54.0 have no DTMF handler on the Vobiz/Plivo media path; the "
             "digits are not available there at all."
         ),
         owner="external gate provider",

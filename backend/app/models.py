@@ -1358,3 +1358,36 @@ def _refuse_consent_history_mutation(mapper, connection, target) -> None:
 
 sa_event.listen(ConsentEvent, "before_update", _refuse_consent_history_mutation)
 sa_event.listen(ConsentEvent, "before_delete", _refuse_consent_history_mutation)
+
+
+class ProviderCredential(TimestampMixin, Base):
+    """An encrypted provider credential, stored server-side (M3.2).
+
+    Only the ciphertext is ever stored. ``ciphertext`` is a Fernet token produced by
+    :class:`app.security.credentials.CredentialCipher`; the plaintext exists only in the
+    request that set it and in the process that uses it. There is no column for the
+    plaintext, no unencrypted cache, and no getter that returns it to a caller outside
+    the server.
+
+    ``key_version`` records which key encrypted the value so a rotation can tell what
+    still needs re-encrypting. ``hint`` is a deliberately non-reversible description
+    ("set 2026-12-11, 39 characters, begins 'AIza'") so an operator can recognise which
+    key is installed without the UI being able to read it back.
+    """
+
+    __tablename__ = "provider_credentials"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    provider: Mapped[str] = mapped_column(String(80), nullable=False)
+    name: Mapped[str] = mapped_column(String(80), nullable=False)
+    ciphertext: Mapped[str] = mapped_column(Text, nullable=False)
+    key_version: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
+    hint: Mapped[str] = mapped_column(String(120), nullable=False, default="")
+    updated_by: Mapped[Optional[str]] = mapped_column(String(120), nullable=True)
+
+    __table_args__ = (
+        UniqueConstraint("provider", "name", name="uq_provider_credentials_provider_name"),
+    )
+
+    def __repr__(self) -> str:  # pragma: no cover - never render the ciphertext
+        return f"<ProviderCredential {self.provider}/{self.name}>"

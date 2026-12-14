@@ -371,6 +371,24 @@ def _migration_006_down(engine: Engine) -> None:
     _ = engine
 
 
+def _migration_007_provider_credentials(engine: Engine) -> None:
+    """Add ``provider_credentials``, the encrypted credential store (M3.2).
+
+    The table holds ciphertext only. ``create_all`` is enough for a fresh database and
+    for an existing one, because this migration adds a whole table rather than a column
+    — there is no ``ALTER`` to guard and no ordering hazard. Written as a migration
+    anyway so the schema version advances and an upgraded deployment reports honestly.
+    """
+    from app.db import Base
+
+    Base.metadata.create_all(bind=engine)
+
+
+def _migration_007_down(engine: Engine) -> None:
+    """Dropping this table would destroy every stored credential. Never automatic."""
+    _ = engine
+
+
 MIGRATIONS: List[Migration] = [
     Migration(1, "initial_schema", _migration_001_initial),
     Migration(2, "async_calls", _migration_002_async_calls, _migration_002_down),
@@ -397,6 +415,12 @@ MIGRATIONS: List[Migration] = [
         "telephony",
         _migration_006_telephony,
         _migration_006_down,
+    ),
+    Migration(
+        7,
+        "provider_credentials",
+        _migration_007_provider_credentials,
+        _migration_007_down,
     ),
 ]
 

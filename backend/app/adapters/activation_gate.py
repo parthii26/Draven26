@@ -156,7 +156,7 @@ def _disclosure_gate(contract_demonstrated: bool) -> Gate:
         ),
         status=GateStatus.BLOCKED,
         detail=(
-            "Dograh v1.53.0 has no disclosure or consent field (six-term search "
+            "Dograh v1.53.0 (and 1.54.0, whose diff is unrelated) has no disclosure or consent field (six-term search "
             "over the source returns zero matches). A workflow can emit one via "
             "extraction_variables plus a webhook template, but no workflow has "
             "been built or demonstrated, so every call currently resolves to "
@@ -256,9 +256,7 @@ def _termination_gate(termination_available: bool) -> Gate:
     )
 
 
-def _recording_gate(
-    upload_disabled: bool, carrier_recording_disabled: bool
-) -> Gate:
+def _recording_gate(upload_disabled: bool, carrier_recording_disabled: bool) -> Gate:
     """Both layers must be off.
 
     Verified: ``ENABLE_CALL_RECORDING_UPLOAD=false`` only skips the *upload*. The
@@ -358,8 +356,7 @@ def _telephony_eligibility_gate(
         requirement="KYC, an owned Indian caller ID and DLT registration.",
         status=GateStatus.UNVERIFIED,
         detail=(
-            "; ".join(missing)
-            + ". Vobiz rents India numbers and carries domestic routes only for "
+            "; ".join(missing) + ". Vobiz rents India numbers and carries domestic routes only for "
             "India-registered businesses after KYC, and outbound calls must "
             "present a Vobiz India number as caller ID."
         ),
@@ -412,8 +409,7 @@ def _consent_to_contact_gate(consent_on_record: bool) -> Gate:
             "application, retained with its provenance."
         ),
         remedy=(
-            "For the controlled test, use the owner's number only, per the "
-            "first-call procedure."
+            "For the controlled test, use the owner's number only, per the first-call procedure."
         ),
     )
 

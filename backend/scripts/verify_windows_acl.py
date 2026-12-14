@@ -53,7 +53,7 @@ from pathlib import Path
 if __package__ in (None, ""):  # executed as a script
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from app.security import keyfile
+from app.security import credentials, keyfile
 
 
 def _result(name: str, passed: bool, detail: str = "") -> dict:
@@ -104,9 +104,12 @@ def run_checks(key_path: str | None = None) -> list[dict]:
 
     try:
         if owns_directory:
-            # Create → protect, so the transient unprotected window is inside this
-            # script rather than something a caller has to remember.
-            keyfile.provision_key_file(key_path)
+            # Use the same helper the application uses to create its real key file,
+            # so this verifies the production path rather than a lookalike. It lives
+            # in ``credentials`` (it owns the key material and the status type), not
+            # in ``keyfile`` (which owns only the platform protection), and getting
+            # that wrong is what made the first Windows CI run fail.
+            credentials.provision_key_file(key_path)
         else:
             keyfile.protect_key_file(key_path)
 

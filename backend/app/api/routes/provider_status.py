@@ -21,6 +21,8 @@ from __future__ import annotations
 
 from fastapi import APIRouter
 
+from app.adapters import gemini_realtime
+from app.adapters.provider_contracts import DOGRAH_FROZEN_VERSION
 from app.config import (
     FROZEN_LLM_MODEL,
     FROZEN_LLM_TEMPERATURE,
@@ -35,6 +37,20 @@ from app.security.credentials import key_status
 from app.utils.redaction import secret_value
 
 router = APIRouter(prefix="/providers", tags=["providers"])
+
+
+def _credential_slots() -> list[dict[str, object]]:
+    """Whether each known credential slot is filled. Never returns a value."""
+    from app.db import SessionLocal
+    from app.services.provider_credentials import list_credentials
+
+    db = SessionLocal()
+    try:
+        return [row.to_report() for row in list_credentials(db)]
+    except Exception:  # noqa: BLE001 - status must never 500 because storage is absent
+        return []
+    finally:
+        db.close()
 
 
 def _present(value) -> bool:
@@ -83,8 +99,15 @@ def provider_status() -> dict:
                 "voice": FROZEN_TTS_VOICE,
                 "language": FROZEN_TTS_LANGUAGE,
             },
-            "orchestration": {"provider": "dograh", "version": "1.53.0"},
+            "orchestration": {"provider": "dograh", "version": DOGRAH_FROZEN_VERSION},
             "telephony": {"provider": "vobiz", "region": "IN"},
+            # M3.2: speech-to-speech realtime is a *different* Dograh mode from the
+            # pipeline above. Both are reported so the response cannot be read as
+            # "the frozen pipeline is now Gemini".
+            "realtime": {
+                **gemini_realtime.describe(),
+                "bridge": gemini_realtime.describe_bridge(),
+            },
         },
         "credentials": {
             "deepgram": {"configured": _present(settings.deepgram_api_key)},
@@ -94,6 +117,9 @@ def provider_status() -> dict:
             "vobiz_auth_token": {"configured": _present(settings.vobiz_auth_token)},
             "consent_webhook_secret": {"configured": _present(settings.consent_webhook_secret)},
             "dograh_api_key": {"configured": _present(settings.dograh_api_key)},
+            # Credential *slots*, with a sha256 fingerprint. Never a value, never a
+            # fragment, never a length.
+            "provider_credentials": _credential_slots(),
             "encryption_key": {
                 "configured": key.configured,
                 "protection_verified": key.protection_verified,

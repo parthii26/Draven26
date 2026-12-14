@@ -68,7 +68,7 @@ def frozen_configurations() -> dict[str, dict]:
             "streaming": True,
             "silence_time_s_inserts_silence": False,
         },
-        "dograh": {"version": "1.53.0", "mode": "pipeline", "configuration_version": 3},
+        "dograh": {"version": "1.54.0", "mode": "pipeline", "configuration_version": 3},
         "vobiz": {
             "sample_rate": 8000,
             "audio_content_type": "audio/x-mulaw;rate=8000",
@@ -94,8 +94,18 @@ class TestFrozenMandateMatchesTheStack:
         assert pc.SARVAM_FROZEN_VOICE == "simran_en_conversation"
         assert pc.SARVAM_FROZEN_LANGUAGE == "en-IN"
 
-    def test_dograh_is_version_1_53_0(self):
-        assert pc.DOGRAH_FROZEN_VERSION == "1.53.0"
+    def test_dograh_is_version_1_54_0(self):
+        """M3.2 moved the pin from 1.53.0 to 1.54.0.
+
+        The bump was checked against the source tree rather than release notes: the
+        Gemini Live surface Draven uses (``GoogleRealtimeLLMConfiguration`` and the
+        ``GOOGLE_REALTIME_*`` option lists) is identical in both tags, and the only
+        relevant 1.54.0 change is #1004, which replaced the retired *Vertex* realtime
+        default with ``gemini-3.8-live``. The pin moved because that is the version the
+        Gemini configuration was verified against, not because 1.54.0 is what makes
+        Gemini Live work.
+        """
+        assert pc.DOGRAH_FROZEN_VERSION == "1.54.0"
 
     def test_vobiz_is_8khz_mulaw_websocket(self):
         assert pc.VOBIZ_FROZEN_SAMPLE_RATE == 8000
@@ -231,7 +241,7 @@ class TestWrongValuesAreRejected:
     def test_a_dograh_credential_in_model_settings_is_rejected(self, field_name):
         report = pc.validate_dograh(
             {
-                "version": "1.53.0",
+                "version": "1.54.0",
                 "mode": "pipeline",
                 "configuration_version": 3,
                 field_name: "something",
@@ -241,8 +251,11 @@ class TestWrongValuesAreRejected:
         assert any(field_name in p for p in report.problems)
 
     def test_a_wrong_dograh_version_is_rejected(self):
+        # 1.53.0 is now the *previous* pin, which makes it the right wrong value to
+        # use: it is a real Dograh version that Draven no longer accepts, so this
+        # cannot pass merely because the string is nonsense.
         report = pc.validate_dograh(
-            {"version": "1.54.0", "mode": "pipeline", "configuration_version": 3}
+            {"version": "1.53.0", "mode": "pipeline", "configuration_version": 3}
         )
         assert not report.ok
 
