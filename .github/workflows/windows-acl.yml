@@ -102,10 +102,15 @@ jobs:
           # annotation. The run log is not reachable from a reviewing machine, so
           # an assertion that fails silently would cost a whole CI round trip.
 
-          # Deliberately no $ErrorActionPreference='Stop': python writes its log
-          # lines to stderr, and 'Stop' turns a native command's stderr into a
-          # terminating error, killing the step before its own assertions run.
-          # Exit codes are checked explicitly instead.
+          # GitHub's pwsh wrapper prepends $ErrorActionPreference = 'stop', and
+          # under that setting a native command's stderr becomes a terminating
+          # error. python logs to stderr, so the step died at the first invocation
+          # before any assertion ran -- that is why the previous run reported only
+          # "exit code 1". Restored to Continue; exit codes are checked explicitly.
+          $ErrorActionPreference = 'Continue'
+          if (Get-Variable PSNativeCommandUseErrorActionPreference -ErrorAction SilentlyContinue) {
+            $PSNativeCommandUseErrorActionPreference = $false
+          }
           $good = & python cli.py provision-key 2>&1 | Out-String
           $goodExit = $LASTEXITCODE
           Write-Host "--- provision-key (happy path), exit $goodExit ---"
