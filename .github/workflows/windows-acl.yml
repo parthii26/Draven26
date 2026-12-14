@@ -66,7 +66,19 @@ jobs:
         env:
           CALL_PROVIDER: mock
           LOG_LEVEL: WARNING
-        run: python -m pytest tests/test_m3_0_2_windows_acl_real.py -q -rs
+        shell: pwsh
+        run: |
+          # On failure the output is re-emitted as ::error:: annotations. The run log
+          # is not always reachable (corporate proxies, sandboxed reviewer machines),
+          # but annotations are served by the API and reach the PR and the checks UI.
+          # Without this a Windows failure reports only "exit code 1".
+          $out = & python -m pytest tests/test_m3_0_2_windows_acl_real.py -q -rs 2>&1 | Out-String
+          Write-Host $out
+          if ($LASTEXITCODE -ne 0) {
+            $out -split "`r?`n" | Where-Object { $_ -ne "" } | Select-Object -Last 30 |
+              ForEach-Object { Write-Host "::error::$_" }
+            exit 1
+          }
 
       # The standalone verifier. Exit 2 means "could not run", and `continue-on-error`
       # is not used: a run that verified nothing must fail the job, not pass it.
