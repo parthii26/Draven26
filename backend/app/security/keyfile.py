@@ -390,7 +390,10 @@ class Win32AclBackend:
         # PSID as an opaque pointer; PSECURITY_DESCRIPTOR likewise.
         self._advapi32.ConvertSidToStringSidW.argtypes = [
             LPVOID,  # Sid
-            POINTER(LPWSTR),  # StringSid (out; LocalFree this)
+            # PSID -> LPWSTR*. Declared as POINTER(LPVOID) so the out-parameter is an
+            # opaque allocated block that must be LocalFree'd, rather than a
+            # c_wchar_p with ctypes' implicit string conversion attached.
+            POINTER(LPVOID),  # StringSid (out; LocalFree this)
         ]
         self._advapi32.ConvertSidToStringSidW.restype = BOOL
 
@@ -525,14 +528,20 @@ class Win32AclBackend:
         ):
             self._raise_win_error("ConvertSidToStringSidW")
         try:
-            text = ctypes.cast(text_pointer, ctypes.c_wchar_p).value
-            if not text:
+            if not text_pointer.value:
                 raise KeyFileProtectionError(
                     "ConvertSidToStringSidW succeeded but produced no string."
                 )
+            # wstring_at reads until the NUL without reinterpreting the pointer, so it
+            # cannot accidentally hand back a Python-owned object.
+            text = ctypes.wstring_at(text_pointer.value)
+            if not text:
+                raise KeyFileProtectionError(
+                    "ConvertSidToStringSidW succeeded but produced an empty string."
+                )
             return text
         finally:
-            if text_pointer:
+            if text_pointer.value:
                 self._kernel32.LocalFree(text_pointer)
 
     def read_acl(self, path: str) -> AclState:
