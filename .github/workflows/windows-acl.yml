@@ -90,6 +90,37 @@ jobs:
       - name: Run the standalone ACL verifier
         run: python scripts/verify_windows_acl.py --json | Tee-Object -FilePath acl-verification.json
 
+      # The library is now verified. This proves the command an operator actually
+      # types works, in the same process shape they run it in -- and that it fails
+      # closed on a path it cannot protect.
+      - name: Run the real CLI provision-key command
+        shell: pwsh
+        env:
+          DRAVEN_CREDENTIAL_KEY_FILE: ${{ runner.temp }}\draven-cli-test\credential.key
+        run: |
+          $ErrorActionPreference = 'Stop'
+
+          python cli.py provision-key
+          if ($LASTEXITCODE -ne 0) { Write-Host "::error::provision-key exited $LASTEXITCODE"; exit 1 }
+
+          if (-not (Test-Path $env:DRAVEN_CREDENTIAL_KEY_FILE)) {
+            Write-Host "::error::provision-key reported success but wrote no key file"; exit 1
+          }
+
+          # Fail closed. cli.py creates missing parent directories, so an absent
+          # path is not a failure case -- it would simply be created. Use a path
+          # whose parent is an existing *file*: mkdir cannot succeed there, so
+          # this exercises the error path rather than the happy one.
+          $blocker = Join-Path $env:RUNNER_TEMP 'draven-blocker'
+          Set-Content -Path $blocker -Value 'not a directory'
+          $env:DRAVEN_CREDENTIAL_KEY_FILE = Join-Path $blocker 'credential.key'
+          python cli.py provision-key
+          if ($LASTEXITCODE -eq 0) {
+            Write-Host "::error::provision-key reported success for an unprotectable path"
+            exit 1
+          }
+          Write-Host "provision-key fails closed on an unprotectable path, as required."
+
       - name: Upload the verification evidence
         if: always()
         uses: actions/upload-artifact@v4
