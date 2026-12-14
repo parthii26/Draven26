@@ -274,13 +274,13 @@ class WindowsKeyFileProtector:
         # already owner-only would be judged "protected" -- a fail-open on the one
         # question the mechanism exists to answer.
         if os.path.isdir(path):
-            return ProtectionResult(
-                protected=False,
-                mechanism=MECHANISM_WINDOWS_DACL,
-                detail=(
-                    "the path is a directory. A directory cannot be a credential key "
-                    "file, and its DACL says nothing about the key's protection."
-                ),
+            # Raised rather than returned, matching verify_posix_mode: a path that is
+            # not a regular file cannot be *inspected* as a key file at all, and a
+            # caller that only reads .protected would otherwise see a value it could
+            # mistake for a verdict.
+            raise KeyFileProtectionError(
+                "the path is a directory. A directory cannot be a credential key file, "
+                "and its DACL says nothing about the key's protection."
             )
         sid = self._backend.current_user_sid()
         state = self._backend.read_acl(path)
@@ -724,11 +724,27 @@ def current_mechanism() -> str:
     return MECHANISM_UNSUPPORTED
 
 
+def _refuse_directory(path: str) -> None:
+    """Refuse a directory as a key file before any platform logic runs.
+
+    Both backends are asked "is this key file protected?", and both can answer
+    yes for a directory whose ACL or mode already looks owner-only. That answer
+    is meaningless: a directory is not a key file. Raised, not returned, because
+    a caller that only reads ``.protected`` would otherwise treat it as a verdict.
+    """
+    if os.path.isdir(path):
+        raise KeyFileProtectionError(
+            "the path is a directory. A directory cannot be a credential key file, "
+            "and its permissions say nothing about the key's protection."
+        )
+
+
 def verify_key_file(path: str, *, backend: Optional[AclBackend] = None) -> ProtectionResult:
     """Verify the key file's effective protection on this platform.
 
     Fails closed on an unrecognised platform rather than returning "probably ok".
     """
+    _refuse_directory(path)
     if is_windows():
         return WindowsKeyFileProtector(backend).verify(path)
     if is_posix():
@@ -749,6 +765,7 @@ def protect_key_file(path: str, *, backend: Optional[AclBackend] = None) -> Prot
     The apply-then-verify order is the point: a caller that only applied would
     have no evidence the restriction took effect.
     """
+    _refuse_directory(path)
     if is_windows():
         return WindowsKeyFileProtector(backend).protect(path)
     if is_posix():

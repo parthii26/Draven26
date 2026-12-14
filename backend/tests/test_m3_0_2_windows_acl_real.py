@@ -24,6 +24,7 @@ real security descriptor. A test that cannot call the API skips; it does not pre
 from __future__ import annotations
 
 import contextlib
+import json
 import os
 import subprocess
 import sys
@@ -217,8 +218,12 @@ class TestFailsClosed:
             if status != 0:
                 pytest.skip(f"could not apply a null DACL (Win32 error {status})")
 
+            # verify_key_file *reports*; raise_if_unprotected is the refusal the
+            # application enforces. A null DACL must fail that, not pass it.
+            result = keyfile.verify_key_file(temp_key_file)
+            assert result.protected is False, "a null DACL was judged safe"
             with pytest.raises(keyfile.KeyFileProtectionError):
-                keyfile.verify_key_file(temp_key_file)
+                result.raise_if_unprotected(temp_key_file)
         finally:
             keyfile.WindowsKeyFileProtector().protect(temp_key_file)
             ctypes.windll.kernel32.LocalFree(descriptor)
@@ -336,7 +341,23 @@ class TestStandaloneVerifier:
             timeout=120,
         )
         assert completed.returncode == 0, completed.stderr
-        assert '"protected": true' in completed.stdout.replace("True", "true")
+
+        # Assert against the schema the script actually emits. It reports
+        # {"check", "passed", "detail"} -- there is no "protected" key, so the
+        # previous assertion here could never pass on any platform.
+        report = json.loads(completed.stdout)
+        assert report["verified_on_windows"] is True
+        assert report["all_passed"] is True
+        by_name = {check["check"]: check for check in report["checks"]}
+        assert by_name["protect_applies_and_verifies"]["passed"] is True
+        for required in (
+            "inheritance_removed",
+            "only_current_identity",
+            "unprotected_file_refused",
+            "null_dacl_refused",
+            "no_key_material_in_output",
+        ):
+            assert by_name[required]["passed"] is True, by_name[required]["detail"]
 
 
 def shutil_rmtree(directory: str) -> None:
