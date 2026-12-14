@@ -56,20 +56,99 @@ jobs:
 
       - name: Confirm the runner is Windows on NTFS
         run: |
-          python -c "import sys; assert sys.platform == 'win32', sys.platform; print('platform:', sys.platform)"
+          python -c "import sys; assert sys.platform == 'win32', sys.platform; print('platform:', sys.platform, sys.version)"
+          python -c "import os, ctypes; root = os.environ.get('SystemDrive', 'C:') + os.sep; b = ctypes.create_unicode_buffer(16); ctypes.windll.kernel32.GetVolumeInformationW(root, None, 0, None, None, None, b, 16); print('filesystem:', b.value, 'on', root); assert b.value.upper() == 'NTFS', b.value"
+
+      # The pytest module runs FIRST because its per-test output is the most
+      # informative signal when something breaks: it names the failing assertion
+      # instead of collapsing to one exit code. `-rs` prints skip reasons.
+      - name: Run the Windows ACL test module
+        env:
+          CALL_PROVIDER: mock
+          LOG_LEVEL: WARNING
+        shell: pwsh
+        run: |
+          # On failure the output is re-emitted as ::error:: annotations. The run log
+          # is not always reachable (corporate proxies, sandboxed reviewer machines),
+          # but annotations are served by the API and reach the PR and the checks UI.
+          # Without this a Windows failure reports only "exit code 1".
+          $out = & python -m pytest tests/test_m3_0_2_windows_acl_real.py -q -rs 2>&1 | Out-String
+          Write-Host $out
+          if ($LASTEXITCODE -ne 0) {
+            # The exception line (E   ...) is the informative one, and it sits above
+            # the trailing stack frames. Emit the whole failure tail, and put the
+            # assertion lines last so they are the most recent annotations.
+            $lines = $out -split "`r?`n" | Where-Object { $_ -ne "" }
+            $key = $lines | Where-Object { $_ -match '^E\s' } | Select-Object -First 8
+            $key | ForEach-Object { Write-Host "::error::$_" }
+            $lines | Select-Object -Last 40 | ForEach-Object { Write-Host "::error::$_" }
+            exit 1
+          }
 
       # The standalone verifier. Exit 2 means "could not run", and `continue-on-error`
       # is not used: a run that verified nothing must fail the job, not pass it.
       - name: Run the standalone ACL verifier
         run: python scripts/verify_windows_acl.py --json | Tee-Object -FilePath acl-verification.json
 
-      # The same checks, driven through pytest, plus the failure modes the script
-      # does not exercise (rotation, provisioning, a failed apply).
-      - name: Run the Windows ACL test module
+      # The library is now verified. This proves the command an operator actually
+      # types works, in the same process shape they run it in -- and that it fails
+      # closed on a path it cannot protect.
+      - name: Run the real CLI provision-key command
+        shell: pwsh
         env:
-          CALL_PROVIDER: mock
-          LOG_LEVEL: WARNING
-        run: python -m pytest tests/test_m3_0_2_windows_acl_real.py -q -rs
+          DRAVEN_CREDENTIAL_KEY_FILE: ${{ runner.temp }}\draven-cli-test\credential.key
+        run: |
+          # Every outcome is echoed and, on failure, re-emitted as an ::error::
+          # annotation. The run log is not reachable from a reviewing machine, so
+          # an assertion that fails silently would cost a whole CI round trip.
+
+          # GitHub's pwsh wrapper prepends $ErrorActionPreference = 'stop', and
+          # under that setting a native command's stderr becomes a terminating
+          # error. python logs to stderr, so the step died at the first invocation
+          # before any assertion ran -- that is why the previous run reported only
+          # "exit code 1". Restored to Continue; exit codes are checked explicitly.
+          $ErrorActionPreference = 'Continue'
+          if (Get-Variable PSNativeCommandUseErrorActionPreference -ErrorAction SilentlyContinue) {
+            $PSNativeCommandUseErrorActionPreference = $false
+          }
+          $good = & python cli.py provision-key 2>&1 | Out-String
+          $goodExit = $LASTEXITCODE
+          Write-Host "--- provision-key (happy path), exit $goodExit ---"
+          Write-Host $good
+
+          if ($goodExit -ne 0) {
+            Write-Host "::error::provision-key exited $goodExit on a normal path. Output: $good"
+            exit 1
+          }
+          if (-not (Test-Path $env:DRAVEN_CREDENTIAL_KEY_FILE)) {
+            Write-Host "::error::provision-key reported success but wrote no key file"
+            exit 1
+          }
+          Write-Host "provision-key created a key at $env:DRAVEN_CREDENTIAL_KEY_FILE"
+
+          # Fail closed. cli.py creates missing parent directories, so an absent
+          # path is the happy case -- it would simply be created. This path has an
+          # existing *file* as its parent, so the directory cannot be made and the
+          # command must exit nonzero.
+          $blocker = Join-Path $env:RUNNER_TEMP 'draven-blocker'
+          Set-Content -Path $blocker -Value 'not a directory'
+          $env:DRAVEN_CREDENTIAL_KEY_FILE = Join-Path $blocker 'credential.key'
+          $bad = & python cli.py provision-key 2>&1 | Out-String
+          $badExit = $LASTEXITCODE
+          Write-Host "--- provision-key (blocked path), exit $badExit ---"
+          Write-Host $bad
+
+          if ($badExit -eq 0) {
+            Write-Host "::error::provision-key reported success for an unprotectable path. Output: $bad"
+            exit 1
+          }
+          Write-Host "provision-key fails closed on an unprotectable path, as required."
+
+          # Required. GitHub's pwsh wrapper appends `exit $LASTEXITCODE`, and the
+          # last native command here is the deliberately-failing one -- so without
+          # this the step would exit 1 even though every assertion above passed.
+          # That is what made three runs fail with no annotation to explain it.
+          exit 0
 
       - name: Upload the verification evidence
         if: always()

@@ -128,10 +128,13 @@ def run_checks(key_path: str | None = None) -> list[dict]:
 
         try:
             verified = keyfile.verify_key_file(key_path)
+            # verify_key_file reports; it does not raise for a merely-unprotected
+            # file. The refusal the application enforces is raise_if_unprotected,
+            # and this script must exercise that same path.
+            verified.raise_if_unprotected(key_path)
         except keyfile.KeyFileProtectionError as exc:
             results.append(_result("protect_applies_and_verifies", False, str(exc)))
-            verified = None
-        if verified is not None:
+        else:
             results.append(
                 _result("protect_applies_and_verifies", verified.protected, verified.detail)
             )
@@ -161,12 +164,13 @@ def run_checks(key_path: str | None = None) -> list[dict]:
         try:
             with open(loose_path, "wb") as handle:
                 handle.write(b"placeholder")
-            refused = False
             try:
-                keyfile.verify_key_file(loose_path)
-            except keyfile.KeyFileProtectionError:
-                refused = True
-            results.append(_result("unprotected_file_refused", refused, "expected a refusal"))
+                keyfile.verify_key_file(loose_path).raise_if_unprotected(loose_path)
+            except keyfile.KeyFileProtectionError as exc:
+                refused, why = True, str(exc)
+            else:
+                refused, why = False, "an unprotected file was accepted as safe"
+            results.append(_result("unprotected_file_refused", refused, why))
         finally:
             with contextlib.suppress(OSError):
                 os.chmod(loose_path, 0o666)
@@ -222,16 +226,11 @@ def _try_null_dacl(key_path: str, backend) -> dict:
             return _result(
                 "null_dacl_refused", False, f"could not apply a null DACL (Win32 error {status})"
             )
-        refused = False
         try:
-            keyfile.verify_key_file(key_path)
-        except keyfile.KeyFileProtectionError:
-            refused = True
-        return _result(
-            "null_dacl_refused",
-            refused,
-            "refused as required" if refused else "a null DACL was accepted as safe",
-        )
+            keyfile.verify_key_file(key_path).raise_if_unprotected(key_path)
+        except keyfile.KeyFileProtectionError as exc:
+            return _result("null_dacl_refused", True, str(exc))
+        return _result("null_dacl_refused", False, "a null DACL was accepted as safe")
     finally:
         # Restore protection so the file can be cleaned up.
         with contextlib.suppress(keyfile.KeyFileProtectionError):
