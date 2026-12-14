@@ -75,8 +75,13 @@ jobs:
           $out = & python -m pytest tests/test_m3_0_2_windows_acl_real.py -q -rs 2>&1 | Out-String
           Write-Host $out
           if ($LASTEXITCODE -ne 0) {
-            $out -split "`r?`n" | Where-Object { $_ -ne "" } | Select-Object -Last 30 |
-              ForEach-Object { Write-Host "::error::$_" }
+            # The exception line (E   ...) is the informative one, and it sits above
+            # the trailing stack frames. Emit the whole failure tail, and put the
+            # assertion lines last so they are the most recent annotations.
+            $lines = $out -split "`r?`n" | Where-Object { $_ -ne "" }
+            $key = $lines | Where-Object { $_ -match '^E\s' } | Select-Object -First 8
+            $key | ForEach-Object { Write-Host "::error::$_" }
+            $lines | Select-Object -Last 40 | ForEach-Object { Write-Host "::error::$_" }
             exit 1
           }
 
