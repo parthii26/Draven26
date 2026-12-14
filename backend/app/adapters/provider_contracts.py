@@ -63,7 +63,7 @@ SARVAM_FROZEN_VOICE = "simran_en_conversation"
 SARVAM_FROZEN_LANGUAGE = "en-IN"
 
 DOGRAH_PROVIDER = "dograh"
-DOGRAH_FROZEN_VERSION = "1.53.0"
+DOGRAH_FROZEN_VERSION = "1.54.0"  # M3.2: 1.54.0 ships the gemini-3.8-live default
 
 VOBIZ_PROVIDER = "vobiz"
 VOBIZ_FROZEN_SAMPLE_RATE = 8000
@@ -205,7 +205,7 @@ DOGRAH_CONTRACT = ProviderContract(
         CredentialRequirement(env_var="DOGRAH_WEBHOOK_SECRET"),
     ),
     unverifiable=(
-        "the instance is reachable and the version is exactly 1.53.0",
+        "the instance is reachable and the version is exactly 1.54.0",
         "the workflow, agent and telephony configuration ids exist",
         "webhook delivery and signature verification against the live instance",
         "that a real call can be terminated from application code",
@@ -393,7 +393,7 @@ def validate_sarvam(configuration: Any) -> ContractReport:
 
 
 def validate_dograh(configuration: Any) -> ContractReport:
-    """Dograh must be 1.53.0 in pipeline mode, with credentials kept out."""
+    """Dograh must be the frozen version in pipeline mode, with credentials kept out."""
     report = ContractReport(provider=DOGRAH_PROVIDER)
     settings = _settings_mapping(configuration)
     _require(report, settings, "version", DOGRAH_FROZEN_VERSION, label="Dograh version")

@@ -11,6 +11,8 @@ from __future__ import annotations
 
 import argparse
 import logging
+import os
+import pathlib
 import sys
 
 from sqlalchemy import func, select
@@ -63,6 +65,154 @@ def cmd_seed_demo() -> int:
         "emails use the .invalid domain."
     )
     return 0
+
+
+def cmd_provision_key() -> int:
+    """Create the encryption key that protects stored provider credentials, once."""
+    from app.security import credentials as creds
+
+    status = creds.key_status()
+    if status.configured and status.protection_verified:
+        logger.info("A verified credential key already exists at %s", status.path)
+        logger.info("Refusing to replace it: that would make every stored credential unreadable.")
+        return 0
+    # Default alongside the database, so a deployment has one directory to protect.
+    # The env var, when set, always wins — that is how a container or a Windows runner
+    # points at a path outside the working tree.
+    db_path = settings.database_path
+    default_target = (
+        db_path.parent / "credentials.key"
+        if db_path is not None
+        else pathlib.Path("data/credentials.key")
+    )
+    target = os.environ.get(creds.KEY_PATH_ENV) or str(default_target)
+    try:
+        result = creds.provision_key_file(target)
+    except creds.CredentialStoreError as exc:
+        logger.error("%s", exc)
+        return 1
+    logger.info("Credential key created at %s", result.path)
+    logger.info(
+        "Protection: %s (%s)",
+        result.protection_mechanism,
+        "verified" if result.protection_verified else "NOT verified",
+    )
+    logger.info("Keep this file. Losing it makes every stored credential unreadable.")
+    return 0
+
+
+def cmd_set_credential() -> int:
+    """Store a provider credential. The value is read without echo and never printed."""
+    import getpass
+
+    from app.security.credentials import CredentialStoreError
+    from app.services import provider_credentials as store
+
+    provider = input(f"Provider ({', '.join(sorted(store.KNOWN_CREDENTIALS))}): ").strip().lower()
+    if provider not in store.KNOWN_CREDENTIALS:
+        logger.error("Unknown provider %r.", provider)
+        return 2
+    names = sorted(store.KNOWN_CREDENTIALS[provider])
+    name = input(f"Credential ({', '.join(names)}): ").strip().lower()
+    if name not in names:
+        logger.error("Unknown credential %r for %s.", name, provider)
+        return 2
+
+    # getpass, so the key never appears on the terminal, in shell history, or in a
+    # scrollback buffer that gets pasted somewhere later.
+    value = getpass.getpass(f"Paste the {provider}/{name} value (input is hidden): ")
+    if not value.strip():
+        logger.error("Nothing entered. No credential was stored.")
+        return 1
+
+    db = SessionLocal()
+    try:
+        summary = store.set_credential(db, provider=provider, name=name, value=value)
+    except (store.CredentialInputError, CredentialStoreError) as exc:
+        logger.error("%s", exc)
+        return 1
+    finally:
+        db.close()
+        # Drop the reference so a traceback in this frame cannot capture it.
+        del value
+
+    print()
+    logger.info("Stored %s/%s — %s", summary.provider, summary.name, summary.hint)
+    logger.info("The value is encrypted at rest and will never be displayed again.")
+    return 0
+
+
+def cmd_credentials() -> int:
+    """List every credential slot and whether it is filled. Never a value."""
+    from app.services import provider_credentials as store
+
+    db = SessionLocal()
+    try:
+        rows = store.list_credentials(db)
+    finally:
+        db.close()
+    print()
+    print(f"  {'provider':<10} {'credential':<12} {'set':<5} hint")
+    for row in rows:
+        print(
+            f"  {row.provider:<10} {row.name:<12} {'yes' if row.configured else 'no':<5} {row.hint}"
+        )
+    print()
+    return 0
+
+
+def cmd_check_gemini() -> int:
+    """Open one real Gemini Live session and report whether setup was accepted.
+
+    Makes a genuine network call to Google. Sends no audio and places no call.
+    """
+    from app.adapters import gemini_live_check as live
+    from app.adapters.gemini_realtime import CONTRACT
+    from app.services import provider_credentials as store
+
+    db = SessionLocal()
+    try:
+        key = store.get_credential(db, provider="gemini", name="api_key")
+    finally:
+        db.close()
+
+    if key is None:
+        logger.error(
+            "No Gemini key is stored. Run `python cli.py set-credential` first "
+            "(provider: gemini, credential: api_key). Nothing was attempted."
+        )
+        return 2
+
+    logger.info("Contacting %s ...", live.LIVE_API_HOST)
+    try:
+        result = live.check_connection(
+            key,
+            model=CONTRACT.model,
+            voice=CONTRACT.voice,
+            language=CONTRACT.language,
+        )
+    finally:
+        del key
+
+    report = result.to_report()
+    print()
+    print(f"  model            {report['model']}")
+    print(f"  attempted        {report['attempted']}")
+    print(f"  connected        {report['connected']}")
+    print(f"  setup complete   {report['setup_complete']}")
+    if report["error_kind"]:
+        print(f"  error kind       {report['error_kind']}")
+    print(f"  detail           {report['detail']}")
+    print()
+    if result.connected:
+        print(f"  This proves:      {report['what_this_proves']}")
+    else:
+        # Printing "this proves a session opened" next to connected=False would be a
+        # false statement in the same block as the contradiction.
+        print("  This proves:      nothing — no session was established.")
+    print(f"  This does NOT:    {report['what_this_does_not_prove']}")
+    print()
+    return 0 if result.connected else 1
 
 
 def cmd_demo_seed() -> int:
@@ -159,6 +309,10 @@ def main(argv: list[str] | None = None) -> int:
         help="Seed the ISOLATED demonstration workspace (requires a *demo* DATABASE_URL)",
     )
     sub.add_parser("status", help="Show schema version and row counts")
+    sub.add_parser("provision-key", help="Create the credential encryption key (once)")
+    sub.add_parser("set-credential", help="Store a provider credential, encrypted")
+    sub.add_parser("credentials", help="List credential slots (never values)")
+    sub.add_parser("check-gemini", help="Open one real Gemini Live session to test the key")
 
     args = parser.parse_args(argv)
     handlers = {
@@ -166,6 +320,10 @@ def main(argv: list[str] | None = None) -> int:
         "reset-db": cmd_reset_db,
         "seed-demo": cmd_seed_demo,
         "demo-seed": cmd_demo_seed,
+        "provision-key": cmd_provision_key,
+        "set-credential": cmd_set_credential,
+        "credentials": cmd_credentials,
+        "check-gemini": cmd_check_gemini,
         "status": cmd_status,
     }
     return handlers[args.command]()
