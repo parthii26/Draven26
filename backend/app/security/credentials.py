@@ -119,6 +119,45 @@ class CredentialKeyStatus:
         }
 
 
+def default_key_path() -> Path:
+    """The conventional key location, resolved from the real process environment."""
+    resolved = resolve_key_path()
+    return resolved if resolved is not None else Path("data") / "credentials.key"
+
+
+def resolve_key_path(environ: Optional[dict[str, str]] = None) -> Optional[Path]:
+    """The key path for this environment, or ``None`` if none can be determined.
+
+    Two modes, and the distinction is deliberate:
+
+    * ``environ is None`` — the real process environment. The env var wins; otherwise
+      fall back to the conventional location beside the database. This is the mode the
+      CLI uses, and the only mode in which a fallback is appropriate.
+    * ``environ`` provided — *that dict is the whole world*. No config fallback. A caller
+      that injects an environment is isolating itself from the process (tests need this,
+      or one suite's fake key would leak into another's), and silently consulting global
+      settings would defeat the isolation.
+
+    Without that split, ``load_key({})`` would wander off to the machine's real config and
+    report a key it was never given.
+    """
+    if environ is not None:
+        raw = (environ.get(KEY_PATH_ENV) or "").strip()
+        return Path(raw) if raw else None
+
+    raw = (os.environ.get(KEY_PATH_ENV) or "").strip()
+    if raw:
+        return Path(raw)
+    try:
+        from app.config import settings
+
+        db_path = settings.database_path
+        if db_path is not None:
+            return db_path.parent / "credentials.key"
+    except Exception:  # noqa: BLE001
+        return None
+
+
 def load_key(environ: Optional[dict[str, str]] = None) -> bytes:
     """Read and validate the Fernet key from the configured file.
 
@@ -126,16 +165,16 @@ def load_key(environ: Optional[dict[str, str]] = None) -> bytes:
     environment — which would make them order-dependent and could leak a fake
     key into another test's ``Settings``.
     """
-    env = os.environ if environ is None else environ
-    raw_path = (env.get(KEY_PATH_ENV) or "").strip()
-    if not raw_path:
+    resolved = resolve_key_path(environ)
+    if resolved is None:
         raise CredentialStoreError(
-            f"{KEY_PATH_ENV} is not set, so no provider credential can be "
-            "encrypted or decrypted. Refusing to continue rather than storing "
-            "a credential in plaintext."
+            f"{KEY_PATH_ENV} is not set and no default location could be "
+            "determined, so no provider credential can be encrypted or "
+            "decrypted. Refusing to continue rather than storing a credential "
+            "in plaintext."
         )
 
-    path = Path(raw_path)
+    path = resolved
 
     # Platform-specific protection, verified rather than assumed.
     #
@@ -256,14 +295,16 @@ def key_status(environ: Optional[dict[str, str]] = None) -> CredentialKeyStatus:
     in the one situation it is most needed: when the key is absent.
     """
     env = os.environ if environ is None else environ
-    path = (env.get(KEY_PATH_ENV) or "").strip() or None
+    resolved = resolve_key_path(environ)
+    path = str(resolved) if resolved is not None else None
     if path is None:
         return CredentialKeyStatus(
             configured=False,
             acceptable=False,
             detail=(
-                f"{KEY_PATH_ENV} is unset. No provider credential may be stored "
-                "until a key file exists; storage fails closed."
+                f"{KEY_PATH_ENV} is unset and no default location is available. "
+                "No provider credential may be stored until a key file exists; "
+                "storage fails closed."
             ),
         )
     mechanism = keyfile.current_mechanism()

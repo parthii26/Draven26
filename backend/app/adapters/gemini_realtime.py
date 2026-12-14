@@ -55,11 +55,30 @@ GEMINI_REALTIME_VOICES: tuple[str, ...] = ("Puck", "Charon", "Kore", "Fenrir", "
 #: un-reviewed change reaches a candidate's ear.
 GEMINI_FROZEN_VOICE = "Kore"
 
-#: What Dograh's field accepts. ISO 639-1 only.
-GEMINI_LANGUAGE_ISO639_1 = "en"
-
-#: What the milestone asks for, and what Dograh 1.54.0 cannot express in that field.
+#: BCP-47 code sent to Gemini as ``speech_config.language_code``.
+#:
+#: A previous version of this module set ``"en"`` here and recorded ``en-IN`` as
+#: inexpressible. That was wrong, and the correction is worth recording because the
+#: mistake was easy to make from the outside.
+#:
+#: Dograh's ``GoogleRealtimeLLMConfiguration.language`` is a plain ``str``; the tuple in
+#: ``GOOGLE_REALTIME_LANGUAGES`` is only ``json_schema_extra={"examples": ...}``, which
+#: feeds a UI dropdown. **Nothing validates against it.** Dograh passes the string
+#: straight to pipecat's ``GeminiLiveLLMSettings``, which is a dataclass (no pydantic
+#: coercion), and pipecat's own docstring states the rule:
+#:
+#:     "A ``Language`` value is sent as Gemini's locale code (``Language.ES`` as
+#:      ``"es-ES"``); a string is sent as given."
+#:
+#: So a bare ``"en-IN"`` reaches ``SpeechConfig(language_code="en-IN")`` verbatim.
+#:
+#: Why ``"en"`` specifically was a defect rather than a safe fallback: pipecat maps
+#: ``Language.EN -> "en-US"``. Had the string ever been resolved through the enum path,
+#: "en" would have become **American** English — the opposite of the intent.
 GEMINI_LANGUAGE_INTENDED = "en-IN"
+
+#: The value actually configured. Same as the intent, because it is expressible.
+GEMINI_LANGUAGE_CONFIGURED = "en-IN"
 
 #: Every language Dograh 1.54.0 lists. ``en-IN`` is absent; that is the finding.
 GEMINI_REALTIME_LANGUAGES: tuple[str, ...] = (
@@ -88,7 +107,7 @@ class GeminiRealtimeContract:
     provider: str = GEMINI_REALTIME_PROVIDER
     model: str = GEMINI_FROZEN_MODEL
     voice: str = GEMINI_FROZEN_VOICE
-    language: str = GEMINI_LANGUAGE_ISO639_1
+    language: str = GEMINI_LANGUAGE_CONFIGURED
 
     @property
     def model_settings(self) -> dict[str, object]:
@@ -112,21 +131,23 @@ class GeminiRealtimeContract:
             problems.append(f"{self.model!r} is not a model Dograh 1.54.0 offers.")
         if self.voice not in GEMINI_REALTIME_VOICES:
             problems.append(f"{self.voice!r} is not a voice Dograh 1.54.0 offers.")
-        if self.language not in GEMINI_REALTIME_LANGUAGES:
-            problems.append(f"{self.language!r} is not an ISO 639-1 code Dograh 1.54.0 accepts.")
+        shape = _validate_language(self.language)
+        if shape:
+            problems.append(shape)
         return problems
 
     @property
     def asks_for_indian_english(self) -> bool:
         """Whether the configured language actually requests Indian English."""
-        return self.language.lower().startswith("en-in")
+        return self.language.lower() == "en-in"
 
     def unverified(self) -> list[str]:
         """Claims that are true of the code but not demonstrated against Gemini."""
         return [
             "that a Gemini Live session opens at all with the user's key",
-            "that the voice produced with language='en' reads as Indian English rather "
-            "than the US-English default Google documents for a missing regional code",
+            f"that the voice produced with language_code={self.language!r} sounds "
+            "Indian English rather than general English. The code is sent verbatim; how "
+            "the voice renders it is a listening judgement on a real session",
             "that output audio transcription is enabled by Dograh's service and lands in "
             "Draven's transcript pipeline",
             "that 16 kHz input / 24 kHz output are resampled correctly through Vobiz",
@@ -145,15 +166,16 @@ def describe() -> dict[str, object]:
         "model": CONTRACT.model,
         "voice": CONTRACT.voice,
         "language_configured": CONTRACT.language,
-        "language_intended": GEMINI_LANGUAGE_INTENDED,
         "asks_for_indian_english": CONTRACT.asks_for_indian_english,
-        "indian_english_verifiable_in_dograh": False,
+        # The value that reaches SpeechConfig.language_code. Asserted by tests against
+        # the constant, so this cannot drift from what the session actually sends.
+        "speech_config_language_code": CONTRACT.language,
         "indian_english_note": (
-            "Dograh 1.54.0's Google realtime config takes an ISO 639-1 code and its "
-            "option list has 'en' but not 'en-IN'. Google preserves regional accents "
-            "only via speech_config.language_code, which Dograh does not expose for "
-            "this provider. So 'en' is what can be configured; whether the voice reads "
-            "as Indian English is unverified and must be judged on a real call."
+            "language_code='en-IN' is sent verbatim. Dograh's language field is a plain "
+            "str and its option tuple is only UI examples, so nothing rejects a BCP-47 "
+            "region tag; pipecat documents that a string is sent as given. Whether the "
+            "resulting voice actually sounds Indian English still has to be heard on a "
+            "real session."
         ),
         "audio": {
             "telephony_in_rate": TELEPHONY_SAMPLE_RATE,
@@ -168,18 +190,49 @@ def describe() -> dict[str, object]:
     }
 
 
+#: Languages Gemini Live documents. Deliberately *not* used to gate the configured
+#: value — Dograh does not validate that field, and this list goes stale as Google adds
+#: locales. It exists so a typo like "en-IND" or "en_IN" is caught.
+GEMINI_DOCUMENTED_LANGUAGES: tuple[str, ...] = (
+    "en-US", "en-GB", "en-IN", "en-AU",
+    "hi-IN", "bn-IN", "ta-IN", "te-IN", "kn-IN", "ml-IN", "gu-IN", "mr-IN",
+)  # fmt: skip
+
+
 def _validate_language(value: str) -> Optional[str]:
-    """Return an error string if ``value`` is not expressible in Dograh 1.54.0."""
-    if value == GEMINI_LANGUAGE_INTENDED:
+    """Return an error string if ``value`` is not a plausible BCP-47 tag.
+
+    This is a *shape* check, not an allow-list. Dograh performs no validation and passes
+    the string to Gemini as ``speech_config.language_code``, so rejecting a valid but
+    unlisted locale here would re-create the bug this module just fixed. The check
+    catches malformed tags (underscores, over-long subtags) while letting real BCP-47
+    codes through.
+
+    English-only screening is enforced separately, in
+    :func:`english_only_screening_ok`.
+    """
+    if not value:
+        return "language must not be empty."
+    if "_" in value:
         return (
-            "Dograh 1.54.0 cannot accept 'en-IN': its Google realtime language field is "
-            "ISO 639-1 and its options are bare codes. Configure 'en' and record the "
-            "accent as unverified, rather than writing a value that looks right and is "
-            "not honoured."
+            f"{value!r} uses an underscore. BCP-47 uses hyphens ('en-IN', not 'en_IN'); "
+            "Google would not recognise the underscore form."
         )
-    if value not in GEMINI_REALTIME_LANGUAGES:
-        return f"{value!r} is not in GOOGLE_REALTIME_LANGUAGES for Dograh 1.54.0."
+    parts = value.split("-")
+    if not (1 <= len(parts) <= 3) or not (2 <= len(parts[0]) <= 3):
+        return f"{value!r} is not a well-formed BCP-47 language tag."
     return None
+
+
+def english_only_screening_ok(language: str = GEMINI_LANGUAGE_CONFIGURED) -> bool:
+    """Whether ``language`` restricts the session to English.
+
+    The milestone requires English-only screening, so an Indian English session and an
+    English-only session are the same decision: ``en-IN`` satisfies both. A value whose
+    primary subtag is not English would relax the screening constraint, and that is what
+    this guards.
+    """
+    return language.split("-")[0].lower() == "en"
 
 
 __all__ = [
@@ -188,8 +241,10 @@ __all__ = [
     "GEMINI_FROZEN_MODEL",
     "GEMINI_FROZEN_VOICE",
     "GEMINI_INPUT_SAMPLE_RATE",
+    "GEMINI_DOCUMENTED_LANGUAGES",
+    "GEMINI_LANGUAGE_CONFIGURED",
     "GEMINI_LANGUAGE_INTENDED",
-    "GEMINI_LANGUAGE_ISO639_1",
+    "english_only_screening_ok",
     "GEMINI_OUTPUT_SAMPLE_RATE",
     "GEMINI_REALTIME_LANGUAGES",
     "GEMINI_REALTIME_PROVIDER",

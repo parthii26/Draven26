@@ -143,11 +143,27 @@ async def _check_async(
                 break
             if "error" in frame:
                 err = frame["error"] or {}
-                result.error_kind = "api_error"
-                result.detail = scrub(
-                    f"API rejected setup: {err.get('status') or err.get('code')}: "
-                    f"{err.get('message', '')}".strip()
-                )
+                status = str(err.get("status") or err.get("code") or "")
+                message = str(err.get("message", ""))
+                # Classify in-band errors the same way as transport-level ones, so the
+                # CLI verdict does not depend on which layer Google reported through.
+                if "RESOURCE_EXHAUSTED" in status or status == "429":
+                    result.error_kind = "quota_exhausted"
+                elif (
+                    "PERMISSION_DENIED" in status
+                    or "UNAUTHENTICATED" in status
+                    or status
+                    in (
+                        "401",
+                        "403",
+                    )
+                ):
+                    result.error_kind = "auth_failed"
+                elif "NOT_FOUND" in status or status == "404":
+                    result.error_kind = "model_unavailable"
+                else:
+                    result.error_kind = "api_error"
+                result.detail = scrub(f"API rejected setup: {status}: {message}".strip(": "))
                 break
     except asyncio.TimeoutError:
         result.error_kind = "timeout"
@@ -180,17 +196,41 @@ async def _check_async(
                 "is invalid."
             )
             return result
-        result.error_kind = kind
-        if "403" in text or "InvalidStatus" in kind:
+        # Ordered most-specific first. The categories below are the ones an operator
+        # acts on differently: rotate the key, wait/raise quota, fix the model, or fix
+        # the network. Collapsing them into "failed" is what makes a check useless.
+        if "429" in text or "ResourceExhausted" in text:
+            result.error_kind = "quota_exhausted"
             result.detail = (
-                "Google refused the key (HTTP 403). The key is wrong, revoked, or not "
-                f"enabled for the Live API. Server said: {text}"
+                "Google accepted the key but refused for quota or rate reasons (HTTP "
+                "429 / RESOURCE_EXHAUSTED). The key is probably valid. The free tier has "
+                f"per-minute and per-day limits; retry later. Server said: {text}"
             )
-        elif "404" in text:
-            result.detail = f"The model endpoint was not found for this key. {text}"
+        elif "403" in text or "PERMISSION_DENIED" in text or "InvalidStatus" in kind:
+            result.error_kind = "auth_failed"
+            result.detail = (
+                "Google refused the key (HTTP 403 / PERMISSION_DENIED). The key is "
+                "wrong, revoked, or the Gemini API is not enabled for its project — "
+                f"that is an authentication problem, not a network one. Server said: {text}"
+            )
+        elif "401" in text or "UNAUTHENTICATED" in text:
+            result.error_kind = "auth_failed"
+            result.detail = (
+                "Google rejected the credential as unauthenticated (HTTP 401). The key "
+                f"string is not a valid API key. Server said: {text}"
+            )
+        elif "404" in text or "NOT_FOUND" in text:
+            result.error_kind = "model_unavailable"
+            result.detail = (
+                "The endpoint or model was not found for this key. If the key is valid, "
+                "is the model available on your tier? "
+                f"Server said: {text}"
+            )
         elif kind == "InvalidURI":
+            result.error_kind = "request_invalid"
             result.detail = f"The Live API URI was rejected before connecting. {text}"
         else:
+            result.error_kind = "unexpected_error"
             result.detail = f"{kind}: {text}"
     finally:
         if ws is not None:

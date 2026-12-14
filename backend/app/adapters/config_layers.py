@@ -246,12 +246,23 @@ def _validate_realtime_configuration(report: LayerReport, configuration: Mapping
             )
     # The language guard is separate from the equality check above, because the
     # tempting wrong value ('en-IN') is the one worth naming explicitly in the error.
-    from app.adapters.gemini_realtime import _validate_language
 
     if isinstance(settings.get("language"), str):
-        problem = _validate_language(settings["language"])
+        from app.adapters.gemini_realtime import (
+            _validate_language as _validate_realtime_language,
+            english_only_screening_ok,
+        )
+
+        problem = _validate_realtime_language(settings["language"])
         if problem:
             report.problems.append(problem)
+        # Draven screens in English only. A non-English primary subtag would relax
+        # that, so it is rejected here rather than discovered from a transcript.
+        if not english_only_screening_ok(settings["language"]):
+            report.problems.append(
+                f"realtime language {settings['language']!r} is not English; the "
+                "screening conversation is English-only ('en-IN' qualifies)."
+            )
 
 
 def validate_model_configuration(configuration: Mapping[str, Any]) -> LayerReport:

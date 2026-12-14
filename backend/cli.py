@@ -11,8 +11,6 @@ from __future__ import annotations
 
 import argparse
 import logging
-import os
-import pathlib
 import sys
 
 from sqlalchemy import func, select
@@ -76,16 +74,14 @@ def cmd_provision_key() -> int:
         logger.info("A verified credential key already exists at %s", status.path)
         logger.info("Refusing to replace it: that would make every stored credential unreadable.")
         return 0
-    # Default alongside the database, so a deployment has one directory to protect.
-    # The env var, when set, always wins — that is how a container or a Windows runner
-    # points at a path outside the working tree.
-    db_path = settings.database_path
-    default_target = (
-        db_path.parent / "credentials.key"
-        if db_path is not None
-        else pathlib.Path("data/credentials.key")
-    )
-    target = os.environ.get(creds.KEY_PATH_ENV) or str(default_target)
+    # Same resolver the read path uses. Deriving the path here independently is how the
+    # two drifted before: provision-key wrote to one location and every later command
+    # reported "no key available".
+    resolved = creds.resolve_key_path()
+    if resolved is None:
+        logger.error("Could not determine where to write the credential key.")
+        return 1
+    target = str(resolved)
     try:
         result = creds.provision_key_file(target)
     except creds.CredentialStoreError as exc:
@@ -195,6 +191,37 @@ def cmd_check_gemini() -> int:
         del key
 
     report = result.to_report()
+    # One plain-language verdict, so the four outcomes an operator must tell apart are
+    # never inferred from a boolean plus a free-text field.
+    verdicts = {
+        "connected": ("SUCCESS", "Key authenticates and the Live API accepted the session setup."),
+        "auth_failed": (
+            "AUTH FAILURE",
+            "The key was rejected. Do NOT treat this as a network problem.",
+        ),
+        "quota_exhausted": (
+            "QUOTA / PERMISSIONS",
+            "The key was accepted; the request was refused for quota reasons.",
+        ),
+        "model_unavailable": (
+            "MODEL UNAVAILABLE",
+            "Endpoint or model not found for this key/tier.",
+        ),
+        "network_blocked": (
+            "LOCAL NETWORK BLOCKED",
+            "No HTTP response at all. This says nothing about the key.",
+        ),
+        "not_configured": ("NOT CONFIGURED", "No key stored; nothing was attempted."),
+    }
+    if result.connected:
+        code, explanation = verdicts["connected"]
+    else:
+        code, explanation = verdicts.get(
+            result.error_kind or "", ("FAILED", "Unclassified failure; see detail below.")
+        )
+    print()
+    print(f"  VERDICT          {code}")
+    print(f"  {explanation}")
     print()
     print(f"  model            {report['model']}")
     print(f"  attempted        {report['attempted']}")
@@ -202,6 +229,7 @@ def cmd_check_gemini() -> int:
     print(f"  setup complete   {report['setup_complete']}")
     if report["error_kind"]:
         print(f"  error kind       {report['error_kind']}")
+    print(f"  language         {CONTRACT.language}")
     print(f"  detail           {report['detail']}")
     print()
     if result.connected:
@@ -213,6 +241,72 @@ def cmd_check_gemini() -> int:
     print(f"  This does NOT:    {report['what_this_does_not_prove']}")
     print()
     return 0 if result.connected else 1
+
+
+def cmd_gemini_audio() -> int:
+    """Stream synthetic audio through a real Gemini Live session.
+
+    Sends a generated voice-like tone. No microphone, no file, no candidate audio, no
+    telephone call. Placed after check-gemini because a working handshake should be
+    established before spending quota on a stream.
+    """
+    from app.adapters import gemini_audio_demo as demo
+    from app.adapters.gemini_realtime import CONTRACT
+    from app.services import provider_credentials as store
+
+    db = SessionLocal()
+    try:
+        key = store.get_credential(db, provider="gemini", name="api_key")
+    finally:
+        db.close()
+    if key is None:
+        logger.error(
+            "No Gemini key is stored. Run `python cli.py set-credential` first. "
+            "Nothing was attempted."
+        )
+        return 2
+
+    logger.info("Opening a real Gemini Live session and streaming synthetic audio ...")
+    try:
+        result = demo.run_demo(
+            key,
+            model=CONTRACT.model,
+            voice=CONTRACT.voice,
+            language=CONTRACT.language,
+        )
+    finally:
+        del key
+
+    r = result.to_report()
+    print()
+    verdict = (
+        "AUDIO ROUND TRIP"
+        if result.audio_bytes_received
+        else ("CONNECTED, NO AUDIO RETURNED" if result.connected else "FAILED")
+    )
+    print(f"  VERDICT              {verdict}")
+    print(f"  connected            {result.connected}")
+    print(f"  frames sent          {r['frames_sent']} ({r['bytes_sent']} bytes at 16 kHz)")
+    print(f"  audio bytes received {r['audio_bytes_received']}")
+    print(f"  input transcript     {r['input_transcript'] or '(none)'}")
+    print(f"  output transcript    {r['output_transcript'] or '(none)'}")
+    if r["error_kind"]:
+        print(f"  error kind           {r['error_kind']}")
+    print(f"  detail               {r['detail']}")
+    print()
+    print(f"  audio source         {r['audio_source']}")
+    if result.audio_bytes_received:
+        print(f"  This proves          {r['what_this_proves']}")
+    else:
+        # Same rule as check-gemini: never assert a success in the same block that
+        # reports it did not happen.
+        print(
+            "  This proves          nothing — no audio completed a round trip "
+            f"({r['frames_sent']} frames sent, {r['audio_bytes_received']} bytes back)."
+        )
+    print(f"  This does NOT prove  {r['what_this_does_not_prove']}")
+    print()
+    return 0 if result.audio_bytes_received else 1
 
 
 def cmd_demo_seed() -> int:
@@ -313,6 +407,10 @@ def main(argv: list[str] | None = None) -> int:
     sub.add_parser("set-credential", help="Store a provider credential, encrypted")
     sub.add_parser("credentials", help="List credential slots (never values)")
     sub.add_parser("check-gemini", help="Open one real Gemini Live session to test the key")
+    sub.add_parser(
+        "gemini-audio",
+        help="Stream SYNTHETIC audio through a real Gemini session (no call, no mic)",
+    )
 
     args = parser.parse_args(argv)
     handlers = {
@@ -324,6 +422,7 @@ def main(argv: list[str] | None = None) -> int:
         "set-credential": cmd_set_credential,
         "credentials": cmd_credentials,
         "check-gemini": cmd_check_gemini,
+        "gemini-audio": cmd_gemini_audio,
         "status": cmd_status,
     }
     return handlers[args.command]()
