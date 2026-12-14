@@ -98,25 +98,43 @@ jobs:
         env:
           DRAVEN_CREDENTIAL_KEY_FILE: ${{ runner.temp }}\draven-cli-test\credential.key
         run: |
-          $ErrorActionPreference = 'Stop'
+          # Every outcome is echoed and, on failure, re-emitted as an ::error::
+          # annotation. The run log is not reachable from a reviewing machine, so
+          # an assertion that fails silently would cost a whole CI round trip.
 
-          python cli.py provision-key
-          if ($LASTEXITCODE -ne 0) { Write-Host "::error::provision-key exited $LASTEXITCODE"; exit 1 }
+          # Deliberately no $ErrorActionPreference='Stop': python writes its log
+          # lines to stderr, and 'Stop' turns a native command's stderr into a
+          # terminating error, killing the step before its own assertions run.
+          # Exit codes are checked explicitly instead.
+          $good = & python cli.py provision-key 2>&1 | Out-String
+          $goodExit = $LASTEXITCODE
+          Write-Host "--- provision-key (happy path), exit $goodExit ---"
+          Write-Host $good
 
-          if (-not (Test-Path $env:DRAVEN_CREDENTIAL_KEY_FILE)) {
-            Write-Host "::error::provision-key reported success but wrote no key file"; exit 1
+          if ($goodExit -ne 0) {
+            Write-Host "::error::provision-key exited $goodExit on a normal path. Output: $good"
+            exit 1
           }
+          if (-not (Test-Path $env:DRAVEN_CREDENTIAL_KEY_FILE)) {
+            Write-Host "::error::provision-key reported success but wrote no key file"
+            exit 1
+          }
+          Write-Host "provision-key created a key at $env:DRAVEN_CREDENTIAL_KEY_FILE"
 
           # Fail closed. cli.py creates missing parent directories, so an absent
-          # path is not a failure case -- it would simply be created. Use a path
-          # whose parent is an existing *file*: mkdir cannot succeed there, so
-          # this exercises the error path rather than the happy one.
+          # path is the happy case -- it would simply be created. This path has an
+          # existing *file* as its parent, so the directory cannot be made and the
+          # command must exit nonzero.
           $blocker = Join-Path $env:RUNNER_TEMP 'draven-blocker'
           Set-Content -Path $blocker -Value 'not a directory'
           $env:DRAVEN_CREDENTIAL_KEY_FILE = Join-Path $blocker 'credential.key'
-          python cli.py provision-key
-          if ($LASTEXITCODE -eq 0) {
-            Write-Host "::error::provision-key reported success for an unprotectable path"
+          $bad = & python cli.py provision-key 2>&1 | Out-String
+          $badExit = $LASTEXITCODE
+          Write-Host "--- provision-key (blocked path), exit $badExit ---"
+          Write-Host $bad
+
+          if ($badExit -eq 0) {
+            Write-Host "::error::provision-key reported success for an unprotectable path. Output: $bad"
             exit 1
           }
           Write-Host "provision-key fails closed on an unprotectable path, as required."
