@@ -56,20 +56,22 @@ jobs:
 
       - name: Confirm the runner is Windows on NTFS
         run: |
-          python -c "import sys; assert sys.platform == 'win32', sys.platform; print('platform:', sys.platform)"
+          python -c "import sys; assert sys.platform == 'win32', sys.platform; print('platform:', sys.platform, sys.version)"
+          python -c "import os, ctypes; root = os.environ.get('SystemDrive', 'C:') + os.sep; b = ctypes.create_unicode_buffer(16); ctypes.windll.kernel32.GetVolumeInformationW(root, None, 0, None, None, None, b, 16); print('filesystem:', b.value, 'on', root); assert b.value.upper() == 'NTFS', b.value"
 
-      # The standalone verifier. Exit 2 means "could not run", and `continue-on-error`
-      # is not used: a run that verified nothing must fail the job, not pass it.
-      - name: Run the standalone ACL verifier
-        run: python scripts/verify_windows_acl.py --json | Tee-Object -FilePath acl-verification.json
-
-      # The same checks, driven through pytest, plus the failure modes the script
-      # does not exercise (rotation, provisioning, a failed apply).
+      # The pytest module runs FIRST because its per-test output is the most
+      # informative signal when something breaks: it names the failing assertion
+      # instead of collapsing to one exit code. `-rs` prints skip reasons.
       - name: Run the Windows ACL test module
         env:
           CALL_PROVIDER: mock
           LOG_LEVEL: WARNING
         run: python -m pytest tests/test_m3_0_2_windows_acl_real.py -q -rs
+
+      # The standalone verifier. Exit 2 means "could not run", and `continue-on-error`
+      # is not used: a run that verified nothing must fail the job, not pass it.
+      - name: Run the standalone ACL verifier
+        run: python scripts/verify_windows_acl.py --json | Tee-Object -FilePath acl-verification.json
 
       - name: Upload the verification evidence
         if: always()

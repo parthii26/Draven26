@@ -43,6 +43,7 @@ credentials out of logs, API responses and exception messages — which is what
 
 from __future__ import annotations
 
+import contextlib
 import os
 from dataclasses import dataclass
 from pathlib import Path
@@ -230,6 +231,26 @@ def generate_key() -> bytes:
     return Fernet.generate_key()
 
 
+def _remove_empty_file(path: str) -> None:
+    """Delete a key file this process created, but only if it is still empty.
+
+    A partially written file could hold key bytes, and deleting it is the correct
+    outcome. The size check is a guard against deleting a *different* file that has
+    appeared at the same path -- for example a key another process provisioned while
+    this one was failing.
+    """
+    with contextlib.suppress(OSError):
+        if os.path.getsize(path) == 0:
+            os.unlink(path)
+
+
+def _discard(path: str, descriptor: int) -> None:
+    """Close a descriptor and remove the empty file it referred to."""
+    with contextlib.suppress(OSError):
+        os.close(descriptor)
+    _remove_empty_file(path)
+
+
 def provision_key_file(
     path: str,
     *,
@@ -260,9 +281,16 @@ def provision_key_file(
         )
     material = generate_key() if key is None else key
 
-    # ``os.open`` with 0600 so the file is never briefly world-readable, then
-    # ``os.fdopen`` so the mode is bound to the inode actually written rather than
-    # to a path that could be re-pointed between the two calls.
+    # Order, and why it changed
+    # -------------------------
+    # This used to write the key first and apply the ACL afterwards. On Windows the
+    # ACL step is the one that can fail (it was failing with Win32 error 6), so a
+    # failed run left a real 44-byte Fernet key on disk, readable by whatever the
+    # inheriting directory granted. Reproduced on Linux with an injected failure.
+    #
+    # Now: create the file, apply and verify protection, and only then write key
+    # material. If protection cannot be established the file is removed. Between
+    # creation and the write the file is empty, so there is nothing to leak.
     flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
     try:
         descriptor = os.open(path, flags, 0o600)
@@ -270,18 +298,38 @@ def provision_key_file(
         raise CredentialStoreError(
             f"the credential key file could not be created ({type(exc).__name__})."
         ) from None
+
     try:
-        with os.fdopen(descriptor, "wb") as handle:
-            handle.write(material)
+        # ``os.fdopen`` binds the mode to the inode actually opened rather than to a
+        # path that could be re-pointed between calls.
+        handle = os.fdopen(descriptor, "wb")
     except OSError as exc:
+        _discard(path, descriptor)
         raise CredentialStoreError(
-            f"the credential key file could not be written ({type(exc).__name__})."
+            f"the credential key file could not be opened for writing ({type(exc).__name__})."
         ) from None
 
-    # Apply and *verify*. On Windows the mode above means nothing, so this is
-    # where the real restriction is established.
-    protection = keyfile.protect_key_file(path)
-    protection.raise_if_unprotected(path)
+    with handle:
+        try:
+            # Empty file, protected ACL. On Windows this is the step that failed.
+            protection = keyfile.protect_key_file(path)
+            protection.raise_if_unprotected(path)
+        except Exception:
+            # Nothing has been written yet, so removing the file cannot destroy a key
+            # that is in use elsewhere: O_EXCL means this process created it.
+            handle.close()
+            _remove_empty_file(path)
+            raise
+        try:
+            handle.write(material)
+            handle.flush()
+            os.fsync(handle.fileno())
+        except OSError as exc:
+            handle.close()
+            _remove_empty_file(path)
+            raise CredentialStoreError(
+                f"the credential key file could not be written ({type(exc).__name__})."
+            ) from None
 
     env = os.environ if environ is None else environ
     env[KEY_PATH_ENV] = path

@@ -302,12 +302,20 @@ class Win32AclBackend:
     _SE_FILE_OBJECT = 1
     _DACL_SECURITY_INFORMATION = 0x00000004
     _PROTECTED_DACL_SECURITY_INFORMATION = 0x80000000
-    _UNPROTECTED_DACL_SECURITY_INFORMATION = 0x20000000
     _SE_DACL_PROTECTED = 0x1000
     _ACCESS_ALLOWED_ACE_TYPE = 0x0
     _ACCESS_DENIED_ACE_TYPE = 0x1
-    _GENERIC_ALL = 0x10000000
     _SDDL_REVISION_1 = 1
+
+    #: ``TOKEN_QUERY``. Only query rights are requested: this code reads the token
+    #: user, never modifies or duplicates the token.
+    _TOKEN_QUERY = 0x0008
+    #: ``TokenUser`` from ``TOKEN_INFORMATION_CLASS``.
+    _TOKEN_USER = 1
+    #: ``AclSizeInformation`` from ``ACL_INFORMATION_CLASS``.
+    _ACL_SIZE_INFORMATION = 2
+    #: ``ERROR_INSUFFICIENT_BUFFER`` — the expected result of a sizing call.
+    _ERROR_INSUFFICIENT_BUFFER = 122
 
     def __init__(self) -> None:
         if sys.platform != "win32":  # pragma: no cover - guarded by callers
@@ -324,43 +332,133 @@ class Win32AclBackend:
         self._configure_signatures()
 
     def _configure_signatures(self) -> None:
-        """Declare argtypes/restypes.
+        """Declare argtypes and restype for every Win32 call used here.
 
-        Done explicitly: on 64-bit Windows a truncated pointer in an untyped
-        ``ctypes`` call is a silent memory-corruption bug, not an exception.
+        Explicit types are not optional on 64-bit Windows. Two failures motivate this
+        block, both of which produce *wrong answers* rather than obvious crashes:
+
+        * ``GetCurrentProcess`` returns the pseudo-handle ``(HANDLE)-1``. Without
+          ``restype = HANDLE`` (a 64-bit ``c_void_p``) ctypes assumes ``c_int`` and
+          truncates it to ``0x00000000FFFFFFFF``. Passing that to
+          ``OpenProcessToken`` fails with **error 6, ERROR_INVALID_HANDLE** — the
+          reported failure.
+        * ``LocalFree`` returns and takes a pointer-sized value. Knelt into an int it
+          is truncated, and freeing a truncated pointer corrupts the heap or throws.
+
+        ``HANDLE``, ``LPVOID`` and ``HLOCAL`` are all pointer-sized
+        (``ctypes.c_void_p``) in ``wintypes``, so they are used rather than ``c_int``.
         """
         ctypes = self._ctypes
         wintypes = self._wintypes
 
-        self._advapi32.GetNamedSecurityInfoW.argtypes = [
-            wintypes.LPWSTR,  # pObjectName
-            ctypes.c_int,  # ObjectType
-            wintypes.DWORD,  # SecurityInfo
-            ctypes.POINTER(ctypes.c_void_p),  # ppsidOwner
-            ctypes.POINTER(ctypes.c_void_p),  # ppsidGroup
-            ctypes.POINTER(ctypes.c_void_p),  # ppDacl
-            ctypes.POINTER(ctypes.c_void_p),  # ppSacl
-            ctypes.POINTER(ctypes.c_void_p),  # ppSecurityDescriptor
+        POINTER = ctypes.POINTER
+        DWORD_P = POINTER(wintypes.DWORD)
+        LPWSTR = wintypes.LPWSTR
+        DWORD = wintypes.DWORD
+        BOOL = wintypes.BOOL
+        HANDLE = wintypes.HANDLE
+        LPVOID = wintypes.LPVOID
+
+        # kernel32 -- process and pseudo-handle.
+        self._kernel32.GetCurrentProcess.argtypes = []
+        # HANDLE, not c_int: this is the truncation that caused error 6.
+        self._kernel32.GetCurrentProcess.restype = HANDLE
+        self._kernel32.CloseHandle.argtypes = [HANDLE]
+        self._kernel32.CloseHandle.restype = BOOL
+        # LocalFree lives in kernel32, not advapi32. HLOCAL and LPVOID are the same
+        # pointer-width type, so the declaration is safe either way.
+        self._kernel32.LocalFree.argtypes = [LPVOID]
+        self._kernel32.LocalFree.restype = LPVOID
+
+        # advapi32 -- token and SID.
+        self._advapi32.OpenProcessToken.argtypes = [
+            HANDLE,  # ProcessHandle
+            DWORD,  # DesiredAccess
+            POINTER(HANDLE),  # TokenHandle (out)
         ]
-        self._advapi32.GetNamedSecurityInfoW.restype = wintypes.DWORD
+        self._advapi32.OpenProcessToken.restype = BOOL
+
+        self._advapi32.GetTokenInformation.argtypes = [
+            HANDLE,  # TokenHandle
+            ctypes.c_int,  # TokenInformationClass
+            LPVOID,  # TokenInformation (may be NULL for the sizing call)
+            DWORD,  # TokenInformationLength
+            DWORD_P,  # ReturnLength (out)
+        ]
+        self._advapi32.GetTokenInformation.restype = BOOL
+
+        # PSID as an opaque pointer; PSECURITY_DESCRIPTOR likewise.
+        self._advapi32.ConvertSidToStringSidW.argtypes = [
+            LPVOID,  # Sid
+            POINTER(LPWSTR),  # StringSid (out; LocalFree this)
+        ]
+        self._advapi32.ConvertSidToStringSidW.restype = BOOL
+
+        self._advapi32.ConvertStringSecurityDescriptorToSecurityDescriptorW.argtypes = [
+            LPWSTR,  # StringSecurityDescriptor
+            DWORD,  # StringSDRevision
+            POINTER(LPVOID),  # SecurityDescriptor (out; LocalFree this)
+            POINTER(DWORD),  # SecurityDescriptorSize (optional, NULL allowed)
+        ]
+        self._advapi32.ConvertStringSecurityDescriptorToSecurityDescriptorW.restype = BOOL
+
+        self._advapi32.GetSecurityDescriptorDacl.argtypes = [
+            LPVOID,  # pSecurityDescriptor
+            POINTER(BOOL),  # lpbDaclPresent
+            POINTER(LPVOID),  # pDacl
+            POINTER(BOOL),  # lpbDaclDefaulted
+        ]
+        self._advapi32.GetSecurityDescriptorDacl.restype = BOOL
+
+        # Sig: GetSecurityDescriptorControl(h, P...CONTROL pControl, LPDWORD lpdwRevision)
+        # The control-and-revision order is easy to invert, and inverting it is not a
+        # crash: both out-parameters are written, so the DACL's protection bit is
+        # silently read from the wrong field and inheritance looks permanently enabled.
+        self._advapi32.GetSecurityDescriptorControl.argtypes = [
+            LPVOID,  # pSecurityDescriptor
+            POINTER(wintypes.WORD),  # pControl (PSECURITY_DESCRIPTOR_CONTROL)
+            DWORD_P,  # lpdwRevision
+        ]
+        self._advapi32.GetSecurityDescriptorControl.restype = BOOL
+
+        # advapi32 -- named security info.
+        self._advapi32.GetNamedSecurityInfoW.argtypes = [
+            LPWSTR,  # pObjectName
+            ctypes.c_int,  # ObjectType
+            DWORD,  # SecurityInfo
+            POINTER(LPVOID),  # ppsidOwner (optional)
+            POINTER(LPVOID),  # ppsidGroup (optional)
+            POINTER(LPVOID),  # ppDacl (optional)
+            POINTER(LPVOID),  # ppSacl (optional)
+            POINTER(LPVOID),  # ppSecurityDescriptor (out; LocalFree this)
+        ]
+        self._advapi32.GetNamedSecurityInfoW.restype = DWORD
 
         self._advapi32.SetNamedSecurityInfoW.argtypes = [
-            wintypes.LPWSTR,
-            ctypes.c_int,
-            wintypes.DWORD,
-            ctypes.c_void_p,
-            ctypes.c_void_p,
-            ctypes.c_void_p,
-            ctypes.c_void_p,
+            LPWSTR,  # pObjectName
+            ctypes.c_int,  # ObjectType
+            DWORD,  # SecurityInfo
+            LPVOID,  # psidOwner
+            LPVOID,  # psidGroup
+            LPVOID,  # pDacl
+            LPVOID,  # pSacl
         ]
-        self._advapi32.SetNamedSecurityInfoW.restype = wintypes.DWORD
+        self._advapi32.SetNamedSecurityInfoW.restype = DWORD
 
-        self._advapi32.GetAce.restype = wintypes.BOOL
-        self._advapi32.GetAclInformation.restype = wintypes.BOOL
-        self._advapi32.ConvertSidToStringSidW.restype = wintypes.BOOL
-        self._advapi32.ConvertStringSecurityDescriptorToSecurityDescriptorW.restype = wintypes.BOOL
-        self._advapi32.GetSecurityDescriptorDacl.restype = wintypes.BOOL
-        self._advapi32.GetSecurityDescriptorControl.restype = wintypes.BOOL
+        self._advapi32.GetAclInformation.argtypes = [
+            LPVOID,  # pAcl
+            LPVOID,  # pAclInformation
+            DWORD,  # nAclInformationLength
+            ctypes.c_int,  # dwAclInformationClass
+        ]
+        self._advapi32.GetAclInformation.restype = BOOL
+
+        self._advapi32.GetAce.argtypes = [
+            LPVOID,  # pAcl
+            DWORD,  # dwAceIndex
+            POINTER(LPVOID),  # pAce (out)
+        ]
+        self._advapi32.GetAce.restype = BOOL
 
     # -- helpers ---------------------------------------------------- #
     def _raise_win_error(self, what: str) -> None:
@@ -368,37 +466,74 @@ class Win32AclBackend:
         raise KeyFileProtectionError(f"{what} failed (Win32 error {code}).")
 
     def current_user_sid(self) -> str:
-        """The SID of the account running this process."""
+        """The SID of the account running this process.
+
+        ``GetCurrentProcess`` is a pseudo-handle and must be passed through at full
+        width; see :meth:`_configure_signatures` for why an undeclared ``restype`` here
+        is the reported error 6.
+        """
         ctypes = self._ctypes
-        token = ctypes.c_void_p()
+        token = self._wintypes.HANDLE()
         if not self._advapi32.OpenProcessToken(
-            self._kernel32.GetCurrentProcess(), 0x0008, ctypes.byref(token)
+            self._kernel32.GetCurrentProcess(),
+            self._TOKEN_QUERY,
+            ctypes.byref(token),
         ):
             self._raise_win_error("OpenProcessToken")
+
         try:
             size = self._wintypes.DWORD(0)
-            # Query the size first; the call is expected to fail with
-            # ERROR_INSUFFICIENT_BUFFER and report the length.
-            self._advapi32.GetTokenInformation(token, 1, None, 0, ctypes.byref(size))
+            # A sizing call. It is *expected* to fail with ERROR_INSUFFICIENT_BUFFER and
+            # report the required length, so the failure is not raised here -- but an
+            # unexpected error must not be mistaken for "buffer already large enough".
+            self._advapi32.GetTokenInformation(token, self._TOKEN_USER, None, 0, ctypes.byref(size))
             if size.value == 0:
                 self._raise_win_error("GetTokenInformation(size)")
+
             buffer = ctypes.create_string_buffer(size.value)
-            if not self._advapi32.GetTokenInformation(token, 1, buffer, size, ctypes.byref(size)):
+            if not self._advapi32.GetTokenInformation(
+                token, self._TOKEN_USER, buffer, size, ctypes.byref(size)
+            ):
                 self._raise_win_error("GetTokenInformation")
-            user_sid = ctypes.cast(buffer, ctypes.POINTER(ctypes.c_void_p))[0]
-            return self._sid_to_string(user_sid)
+
+            # TOKEN_USER is a single TOKEN_USER struct whose first member is SID_AND_
+            # ATTRIBUTES { PSID Sid; DWORD Attributes; }. Reading it as a void_p is
+            # correct only because Sid is the first member and pointers are
+            # pointer-sized; explicitly pointing at pointer-sized slots makes that
+            # assumption visible rather than accidental.
+            sid_address = ctypes.cast(buffer, ctypes.POINTER(ctypes.c_void_p)).contents.value
+            if not sid_address:
+                raise KeyFileProtectionError("GetTokenInformation returned a null user SID.")
+            return self._sid_to_string(sid_address)
         finally:
-            self._kernel32.CloseHandle(token)
+            if token:
+                self._kernel32.CloseHandle(token)
 
     def _sid_to_string(self, sid: int) -> str:
+        """``ConvertSidToStringSidW`` + ``LocalFree``.
+
+        ``sid`` is a raw pointer value (an int). It is converted to ``c_void_p`` so the
+        call receives a pointer-width argument rather than an ``int`` that ctypes may
+        narrow. The string is ``LocalFree``d through ``c_void_p(text_pointer)``:
+        freeing the ``c_wchar_p`` object itself would hand the allocator the address of
+        a Python object rather than the block Windows allocated.
+        """
         ctypes = self._ctypes
-        out = ctypes.c_wchar_p()
-        if not self._advapi32.ConvertSidToStringSidW(sid, ctypes.byref(out)):
+        text_pointer = ctypes.c_void_p()
+        if not self._advapi32.ConvertSidToStringSidW(
+            ctypes.c_void_p(sid), ctypes.byref(text_pointer)
+        ):
             self._raise_win_error("ConvertSidToStringSidW")
         try:
-            return out.value or ""
+            text = ctypes.cast(text_pointer, ctypes.c_wchar_p).value
+            if not text:
+                raise KeyFileProtectionError(
+                    "ConvertSidToStringSidW succeeded but produced no string."
+                )
+            return text
         finally:
-            self._kernel32.LocalFree(out)
+            if text_pointer:
+                self._kernel32.LocalFree(text_pointer)
 
     def read_acl(self, path: str) -> AclState:
         """Read the DACL, its control bits and the set of grantees."""
@@ -429,11 +564,22 @@ class Win32AclBackend:
                 self._kernel32.LocalFree(descriptor)
 
     def _security_descriptor_control(self, descriptor) -> tuple[int, int]:
+        """Return ``(revision, control)`` from the security descriptor.
+
+        Argument order follows the signature exactly:
+        ``GetSecurityDescriptorControl(pSD, pControl, lpdwRevision)``. Passing the two
+        out-parameters the wrong way round does not crash -- Windows writes both -- but
+        it writes a DWORD through a WORD buffer (a 2-byte overrun) and then reports the
+        *revision* where the caller expects the *control* bits. The practical effect is
+        that ``SE_DACL_PROTECTED`` is never observed, so every protected DACL is judged
+        as still inheriting.
+        """
         ctypes = self._ctypes
         revision = self._wintypes.DWORD(0)
+        # SECURITY_DESCRIPTOR_CONTROL is a WORD.
         control = self._wintypes.WORD(0)
         if not self._advapi32.GetSecurityDescriptorControl(
-            descriptor, ctypes.byref(revision), ctypes.byref(control)
+            descriptor, ctypes.byref(control), ctypes.byref(revision)
         ):
             self._raise_win_error("GetSecurityDescriptorControl")
         return int(revision.value), int(control.value)
