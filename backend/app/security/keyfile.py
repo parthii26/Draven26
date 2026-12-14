@@ -599,16 +599,24 @@ class Win32AclBackend:
             # A null DACL grants everyone full access.
             return ("<null-dacl-grants-everyone>",)
 
+        # ACL_SIZE_INFORMATION is three DWORDs (12 bytes), not three WORDs (6).
+        # Declared with WORD it occupies 6 bytes, so GetAclInformation is told the
+        # struct is too small and fails with ERROR_INSUFFICIENT_BUFFER (122) -- and
+        # the count it would have written lands in the wrong half of each field.
         class _AclSizeInfo(ctypes.Structure):
             _fields_ = [
-                ("AceCount", self._wintypes.WORD),
-                ("AclBytesInUse", self._wintypes.WORD),
-                ("AclBytesFree", self._wintypes.WORD),
+                ("AceCount", self._wintypes.DWORD),
+                ("AclBytesInUse", self._wintypes.DWORD),
+                ("AclBytesFree", self._wintypes.DWORD),
             ]
 
         info = _AclSizeInfo()
-        if not self._advapi32.GetAclInformation(dacl, ctypes.byref(info), ctypes.sizeof(info), 2):
-            self._raise_win_error("GetAclInformation")
+        if not self._advapi32.GetAclInformation(
+            dacl, ctypes.byref(info), ctypes.sizeof(info), self._ACL_SIZE_INFORMATION
+        ):
+            self._raise_win_error(
+                f"GetAclInformation(sizeof(ACL_SIZE_INFORMATION)={ctypes.sizeof(info)})"
+            )
 
         class _AceHeader(ctypes.Structure):
             _fields_ = [
