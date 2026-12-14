@@ -269,6 +269,19 @@ class WindowsKeyFileProtector:
         self._backend = backend if backend is not None else Win32AclBackend()
 
     def verify(self, path: str) -> ProtectionResult:
+        # A directory is never a valid key file, and GetNamedSecurityInfoW happily
+        # returns a directory's DACL. Without this check a directory whose ACL was
+        # already owner-only would be judged "protected" -- a fail-open on the one
+        # question the mechanism exists to answer.
+        if os.path.isdir(path):
+            return ProtectionResult(
+                protected=False,
+                mechanism=MECHANISM_WINDOWS_DACL,
+                detail=(
+                    "the path is a directory. A directory cannot be a credential key "
+                    "file, and its DACL says nothing about the key's protection."
+                ),
+            )
         sid = self._backend.current_user_sid()
         state = self._backend.read_acl(path)
         return verify_windows_acl(state, current_user_sid=sid)
