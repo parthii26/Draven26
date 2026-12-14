@@ -10,6 +10,7 @@ python cli.py demo-seed      # seed the ISOLATED demonstration database
 from __future__ import annotations
 
 import argparse
+import contextlib
 import logging
 import sys
 
@@ -81,6 +82,15 @@ def cmd_provision_key() -> int:
     if resolved is None:
         logger.error("Could not determine where to write the credential key.")
         return 1
+    # Create the directory rather than depending on `init-db` having run first. The
+    # underlying key writer reports "could not be created (FileNotFoundError)", which
+    # does not tell an operator that the fix is `mkdir`. Provisioning the key is a
+    # standalone step and should not silently require another one.
+    try:
+        resolved.parent.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        logger.error("Could not create the key directory %s: %s", resolved.parent, exc)
+        return 1
     target = str(resolved)
     try:
         result = creds.provision_key_file(target)
@@ -101,6 +111,7 @@ def cmd_set_credential() -> int:
     """Store a provider credential. The value is read without echo and never printed."""
     import getpass
 
+    from app.security import credentials as creds
     from app.security.credentials import CredentialStoreError
     from app.services import provider_credentials as store
 
@@ -113,6 +124,22 @@ def cmd_set_credential() -> int:
     if name not in names:
         logger.error("Unknown credential %r for %s.", name, provider)
         return 2
+
+    # Check the encryption key exists BEFORE prompting for the secret. Discovering it
+    # is missing afterwards makes the operator paste the key a second time, which is
+    # both annoying and an extra chance for it to end up somewhere it should not.
+    status = creds.key_status()
+    if not (status.configured and status.acceptable):
+        logger.error(
+            "No usable credential encryption key, so nothing was stored.\n"
+            "Run this once, then repeat this command:\n"
+            "\n"
+            "    python cli.py provision-key\n"
+            "\n"
+            "Reason: %s",
+            status.detail or "the key file is missing or not adequately protected",
+        )
+        return 1
 
     # getpass, so the key never appears on the terminal, in shell history, or in a
     # scrollback buffer that gets pasted somewhere later.
@@ -133,7 +160,7 @@ def cmd_set_credential() -> int:
         del value
 
     print()
-    logger.info("Stored %s/%s — %s", summary.provider, summary.name, summary.hint)
+    logger.info("Stored %s/%s - %s", summary.provider, summary.name, summary.hint)
     logger.info("The value is encrypted at rest and will never be displayed again.")
     return 0
 
@@ -237,7 +264,7 @@ def cmd_check_gemini() -> int:
     else:
         # Printing "this proves a session opened" next to connected=False would be a
         # false statement in the same block as the contradiction.
-        print("  This proves:      nothing — no session was established.")
+        print("  This proves:      nothing - no session was established.")
     print(f"  This does NOT:    {report['what_this_does_not_prove']}")
     print()
     return 0 if result.connected else 1
@@ -301,7 +328,7 @@ def cmd_gemini_audio() -> int:
         # Same rule as check-gemini: never assert a success in the same block that
         # reports it did not happen.
         print(
-            "  This proves          nothing — no audio completed a round trip "
+            "  This proves          nothing - no audio completed a round trip "
             f"({r['frames_sent']} frames sent, {r['audio_bytes_received']} bytes back)."
         )
     print(f"  This does NOT prove  {r['what_this_does_not_prove']}")
@@ -350,7 +377,7 @@ def cmd_demo_seed() -> int:
     if summary["candidate_has_usable_phone"]:
         print("  Phone    : an authorised test number is on file")
     else:
-        print("  Phone    : none yet — enter your own authorised number in the candidate screen")
+        print("  Phone    : none yet - enter your own authorised number in the candidate screen")
     print()
     from app.demo_workspace import describe_missing_prerequisites
 
@@ -428,5 +455,25 @@ def main(argv: list[str] | None = None) -> int:
     return handlers[args.command]()
 
 
+def _make_output_safe() -> None:
+    """Stop a non-UTF-8 console from crashing the CLI on a stray character.
+
+    A Windows console defaults to the OEM code page (cp437, cp1252, ...) rather than
+    UTF-8. Any character outside it raises ``UnicodeEncodeError`` at print time, which
+    would abort a command *after* it had already done its work -- the worst kind of
+    failure, because the credential is stored but the operator sees a traceback and
+    assumes it was not.
+
+    The output strings are ASCII, so this is a backstop rather than the fix. ``replace``
+    is chosen over ``strict`` deliberately: a mangled em-dash in a status line is
+    harmless, and an exception during credential setup is not.
+    """
+    for stream in (sys.stdout, sys.stderr):
+        # A redirected pipe has no reconfigure(), and that is fine.
+        with contextlib.suppress(Exception):
+            stream.reconfigure(errors="replace")  # type: ignore[attr-defined]
+
+
 if __name__ == "__main__":
+    _make_output_safe()
     sys.exit(main())

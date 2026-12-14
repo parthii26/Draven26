@@ -168,10 +168,10 @@ def load_key(environ: Optional[dict[str, str]] = None) -> bytes:
     resolved = resolve_key_path(environ)
     if resolved is None:
         raise CredentialStoreError(
-            f"{KEY_PATH_ENV} is not set and no default location could be "
-            "determined, so no provider credential can be encrypted or "
-            "decrypted. Refusing to continue rather than storing a credential "
-            "in plaintext."
+            f"No key path is available: {KEY_PATH_ENV} is unset and this environment "
+            "supplies no default location. Set the variable to the key file, then run "
+            "`python cli.py provision-key`. Refusing to continue rather than storing a "
+            "credential in plaintext."
         )
 
     path = resolved
@@ -294,7 +294,6 @@ def key_status(environ: Optional[dict[str, str]] = None) -> CredentialKeyStatus:
     Used by the readiness report. A readiness check that raised would be useless
     in the one situation it is most needed: when the key is absent.
     """
-    env = os.environ if environ is None else environ
     resolved = resolve_key_path(environ)
     path = str(resolved) if resolved is not None else None
     if path is None:
@@ -309,7 +308,7 @@ def key_status(environ: Optional[dict[str, str]] = None) -> CredentialKeyStatus:
         )
     mechanism = keyfile.current_mechanism()
     try:
-        load_key(env)
+        load_key(environ)
     except CredentialStoreError as exc:
         return CredentialKeyStatus(
             configured=True,

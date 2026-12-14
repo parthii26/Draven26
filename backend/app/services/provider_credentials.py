@@ -117,9 +117,12 @@ def _cipher() -> CredentialCipher:
         return CredentialCipher.from_environment()
     except CredentialStoreError as exc:
         raise CredentialStoreError(
-            "No credential encryption key is available. Provision one first:\n"
+            "No credential encryption key is available, so nothing was stored.\n"
+            "Run this once, then repeat the command that failed:\n"
+            "\n"
             "    python cli.py provision-key\n"
-            f"({exc})"
+            "\n"
+            f"Reason: {exc}"
         ) from None
 
 
